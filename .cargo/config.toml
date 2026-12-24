@@ -1,0 +1,9 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+DFO_APP_REPOSITORY = "df-overlay/dfo"
+DFO_DATA_REPOSITORY = "df-overlay/data"

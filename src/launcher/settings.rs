@@ -1,0 +1,368 @@
+use super::*;
+
+impl Launcher {
+    pub(super) fn open_setting(&mut self, tab: SettingsTab, ctx: &Context) {
+        self.page = Page::Setting(tab);
+        self.notice = None;
+        match tab {
+            SettingsTab::Game => {
+                self.game_path_input = game::config(&self.dir)
+                    .unwrap_or_default()
+                    .game_executable
+                    .as_deref()
+                    .map(|path| path_text(game::installation_directory(path).unwrap_or(path)))
+                    .unwrap_or_default();
+                self.saved_game_path.clone_from(&self.game_path_input);
+                self.detect_game();
+            }
+            SettingsTab::Keys => self.binding_draft = self.bindings,
+            SettingsTab::Management => {
+                self.settings_state = user_settings::state(&self.dir, validate_document)
+            }
+            SettingsTab::Updates => self.updates.check(ctx, &self.dir),
+        }
+    }
+
+    pub(super) fn setting(&mut self, ui: &mut Ui, tab: SettingsTab) {
+        match tab {
+            SettingsTab::Game => self.game_settings(ui),
+            SettingsTab::Keys => self.key_settings(ui),
+            SettingsTab::Management => self.manage_settings(ui),
+            SettingsTab::Updates => self.updates.show(ui, &self.window, &self.dir),
+        }
+    }
+
+    pub(super) fn game_settings(&mut self, ui: &mut Ui) {
+        let automatic = self
+            .automatic_game
+            .as_ref()
+            .map_or("자동 탐색", |detected| detected.directory.as_str());
+        if path_field(
+            ui,
+            &self.window,
+            &mut self.game_path_input,
+            automatic,
+            "델타포스 설치 폴더 선택",
+        ) && let Some(saved) = optional_path(&self.saved_game_path)
+            && same_directory(&input_path(&self.game_path_input), &saved)
+        {
+            self.game_path_input.clone_from(&self.saved_game_path);
+        }
+        ui.add_space(6.0);
+        let version = df_overlay::updates::APP_VERSION;
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("버전: {version}"))
+                    .size(SETTINGS_TEXT_SIZE)
+                    .color(DIM),
+            )
+            .truncate(),
+        );
+    }
+
+    pub(super) fn manage_settings(&mut self, ui: &mut Ui) {
+        let button_width = two_button_width(ui);
+        let overlay_running = self.overlay_running;
+        ui.horizontal(|ui| {
+            if settings_button(
+                ui,
+                "설정 가져오기",
+                !overlay_running && self.settings_state != user_settings::State::Newer,
+                false,
+                button_width,
+            )
+            .clicked()
+            {
+                self.transfer_settings(false, ui.ctx());
+            }
+            if settings_button(ui, "설정 내보내기", true, false, button_width).clicked() {
+                self.transfer_settings(true, ui.ctx());
+            }
+        });
+        let message = match self.settings_state {
+            user_settings::State::Ready => return,
+            user_settings::State::Newer => "더 최신 버전에서 저장한 설정입니다.",
+            user_settings::State::Damaged { can_restore } => {
+                ui.horizontal(|ui| {
+                    for (label, restore) in [("초기화", false), ("백업 복원", true)] {
+                        let enabled = !overlay_running && (!restore || can_restore);
+                        if settings_button(ui, label, enabled, false, button_width).clicked() {
+                            let result =
+                                user_settings::recover(&self.dir, restore, validate_document)
+                                    .and_then(|()| self.reload_settings(ui.ctx()));
+                            self.notice = None;
+                            if let Err(error) = result {
+                                windows::log(&self.dir, &format!("설정 복구 실패: {error}"));
+                                self.settings_state =
+                                    user_settings::state(&self.dir, validate_document);
+                            }
+                        }
+                    }
+                });
+                "설정 파일을 읽지 못했습니다."
+            }
+        };
+        if self.settings_state != user_settings::State::Ready {
+            ui.add_space(14.0);
+            ui.add(
+                egui::Label::new(RichText::new(message).size(SETTINGS_TEXT_SIZE).color(AMBER))
+                    .truncate(),
+            );
+        }
+    }
+
+    fn reload_settings(&mut self, ctx: &Context) -> AppResult<()> {
+        let bindings = Bindings::load(&self.dir)?;
+        bindings.log_changes(&self.dir, Some(self.bindings));
+        self.bindings = bindings;
+        self.binding_draft = bindings;
+        self.remember_mission_screen = user_settings::remember_mission_screen(&self.dir)?;
+        self.show_map_operations = user_settings::show_map_operations(&self.dir)?;
+        self.settings_state = user_settings::state(&self.dir, validate_document);
+        self.updates.game_changed(ctx, &self.dir);
+        Ok(())
+    }
+
+    pub(super) fn transfer_settings(&mut self, export: bool, ctx: &Context) {
+        let result = self.window.pick_settings_file(export).and_then(|path| {
+            let Some(path) = path else {
+                return Ok(false);
+            };
+            if export {
+                user_settings::export_file(&self.dir, &path)?;
+            } else {
+                user_settings::import_file(&self.dir, &path, validate_document)?;
+                self.reload_settings(ctx)?;
+            }
+            Ok(true)
+        });
+        match result {
+            Ok(true) => self.message(
+                if export {
+                    "설정을 내보냈습니다."
+                } else {
+                    "설정을 가져왔습니다."
+                },
+                false,
+            ),
+            Ok(false) => (),
+            Err(error) => {
+                let action = if export {
+                    "설정 내보내기"
+                } else {
+                    "설정 가져오기"
+                };
+                windows::log(&self.dir, &format!("{action} 실패: {error}"));
+                let text = error
+                    .downcast_ref::<user_settings::TransferError>()
+                    .map_or("설정 파일을 읽지 못했습니다.", |error| {
+                        error.kind.message()
+                    });
+                self.message(text, true);
+            }
+        }
+    }
+
+    pub(super) fn key_settings(&mut self, ui: &mut Ui) {
+        self.binding_row(
+            ui,
+            "임무 오버레이",
+            BindingField::Overlay,
+            self.binding_draft.overlay,
+        );
+        ui.add_space(12.0);
+        self.binding_row(ui, "맵 오버레이", BindingField::Map, self.binding_draft.map);
+    }
+
+    pub(super) fn settings_actions(&mut self, ui: &mut Ui, tab: SettingsTab) {
+        let button_width = two_button_width(ui);
+        ui.horizontal(|ui| {
+            if settings_button(ui, "기본값", true, false, button_width).clicked() {
+                self.reset_setting(tab);
+            }
+            let can_save = match tab {
+                SettingsTab::Game => {
+                    !self.overlay_running && self.game_path_input != self.saved_game_path
+                }
+                SettingsTab::Keys => {
+                    self.binding_capture.is_none() && self.binding_draft != self.bindings
+                }
+                SettingsTab::Management | SettingsTab::Updates => false,
+            };
+            if settings_button(ui, "저장", can_save, true, button_width).clicked() {
+                let result = match tab {
+                    SettingsTab::Game => self
+                        .save_game_path(ui.ctx())
+                        .map(|()| "게임 설치 경로를 저장했습니다."),
+                    SettingsTab::Keys => self.binding_draft.save(&self.dir).map(|()| {
+                        self.bindings = self.binding_draft;
+                        "단축키를 저장했습니다."
+                    }),
+                    SettingsTab::Management | SettingsTab::Updates => return,
+                };
+                match result {
+                    Ok(message) => self.message(message, false),
+                    Err(error) => {
+                        if tab == SettingsTab::Keys {
+                            windows::log(&self.dir, &format!("단축키 저장 실패: {error}"));
+                        }
+                        let detail = error.to_string();
+                        let text = if tab == SettingsTab::Keys
+                            && detail != "같은 단축키를 사용할 수 없습니다."
+                        {
+                            "단축키를 저장하지 못했습니다."
+                        } else {
+                            detail.as_str()
+                        };
+                        self.message(text, true);
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn reset_setting(&mut self, tab: SettingsTab) {
+        self.notice = None;
+        match tab {
+            SettingsTab::Game => {
+                self.game_path_input.clear();
+                self.detect_game();
+            }
+            SettingsTab::Keys => {
+                self.cancel_binding_capture();
+                self.binding_draft = Bindings::default();
+            }
+            SettingsTab::Management | SettingsTab::Updates => (),
+        }
+    }
+
+    pub(super) fn save_game_path(&mut self, ctx: &Context) -> AppResult<()> {
+        if let Some(path) = optional_path(&self.game_path_input) {
+            game::validate_game(&path).map_err(|error| {
+                windows::log(&self.dir, &format!("게임 설치 정보 검증 실패: {error}"));
+                if error
+                    .to_string()
+                    .starts_with("델타포스 실행 파일을 찾지 못했습니다.")
+                {
+                    "잘못된 폴더입니다."
+                } else {
+                    "델타포스 설치를 확인할 수 없습니다."
+                }
+            })?;
+            let exe = game::set_game(&self.dir, &path).map_err(|error| {
+                windows::log(&self.dir, &format!("게임 설치 경로 저장 실패: {error}"));
+                "게임 설치 경로를 저장하지 못했습니다."
+            })?;
+            self.game_path_input = path_text(game::installation_directory(&exe).unwrap_or(&path));
+        } else {
+            game::reset_game(&self.dir).map_err(|error| {
+                windows::log(&self.dir, &format!("게임 설치 경로 저장 실패: {error}"));
+                "게임 설치 경로를 저장하지 못했습니다."
+            })?;
+        }
+        self.detect_game();
+        self.saved_game_path.clone_from(&self.game_path_input);
+        self.updates.game_changed(ctx, &self.dir);
+        Ok(())
+    }
+
+    pub(super) fn binding_row(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        field: BindingField,
+        shortcut: Shortcut,
+    ) {
+        let recording = self.binding_capture == Some(field);
+        ui.horizontal(|ui| {
+            let label = ui.add_sized(
+                [122.0, CONTROL_HEIGHT],
+                egui::Label::new(RichText::new(title).size(16.0).strong()).halign(egui::Align::Min),
+            );
+            let chord = if recording {
+                self.window
+                    .capture_label()
+                    .unwrap_or_else(|| "키 입력 중…".to_owned())
+            } else {
+                shortcut.label()
+            };
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), CONTROL_HEIGHT), Sense::click());
+            let response = response.labelled_by(label.id);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &chord));
+            let edge = if recording || response.has_focus() {
+                MINT
+            } else if response.hovered() {
+                DIM
+            } else {
+                LINE
+            };
+            ui.painter().rect(
+                rect,
+                2.0,
+                SURFACE,
+                Stroke::new(1.0_f32, edge),
+                StrokeKind::Inside,
+            );
+            ui.painter_at(rect).text(
+                rect.left_center() + vec2(f32::from(FIELD_PADDING), 0.0),
+                Align2::LEFT_CENTER,
+                chord,
+                FontId::proportional(SETTINGS_TEXT_SIZE),
+                if recording {
+                    MINT
+                } else {
+                    ui.visuals().text_color()
+                },
+            );
+            if response.secondary_clicked() {
+                self.cancel_binding_capture();
+                let defaults = Bindings::default();
+                match field {
+                    BindingField::Overlay => self.binding_draft.overlay = defaults.overlay,
+                    BindingField::Map => self.binding_draft.map = defaults.map,
+                }
+            } else if response.clicked() {
+                if recording {
+                    self.cancel_binding_capture();
+                } else {
+                    self.notice = None;
+                    self.binding_capture = Some(field);
+                    self.window.begin_capture();
+                }
+            }
+        });
+    }
+
+    pub(super) fn cancel_binding_capture(&mut self) {
+        self.window.cancel_capture();
+        self.binding_capture = None;
+    }
+
+    pub(super) fn read_binding_capture(&mut self) {
+        let Some(result) = self.window.take_capture() else {
+            return;
+        };
+        let Some(field) = self.binding_capture.take() else {
+            return;
+        };
+        match result {
+            RecordedShortcut::Captured(shortcut) => match field {
+                BindingField::Overlay => self.binding_draft.overlay = shortcut,
+                BindingField::Map => self.binding_draft.map = shortcut,
+            },
+            RecordedShortcut::Invalid(error) => self.message(error, true),
+            RecordedShortcut::Canceled => (),
+        }
+    }
+}
+
+pub(crate) fn validate_document(
+    bindings: &serde_json::Value,
+    progress: &serde_json::Value,
+) -> AppResult<()> {
+    serde_json::from_value::<Bindings>(bindings.clone())?
+        .validate()
+        .map_err(|e| user_settings::TransferKind::Conflict.wrap(e))?;
+    progress::validate_settings(progress)
+}

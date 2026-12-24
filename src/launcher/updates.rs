@@ -1,0 +1,418 @@
+use super::{
+    AMBER, DIM, LINE, MINT, SETTINGS_TEXT_SIZE, settings_button_frame, window::LauncherWindow,
+};
+use crate::platform::windows;
+use df_format::version::DataVersion;
+use df_overlay::{
+    AppResult,
+    download::Control,
+    store,
+    updates::{APP_VERSION, AppUpdate, DataUpdate, FailureKind, UpdateFailure, UpdateServer},
+};
+use eframe::egui::{
+    self, Atom, Button, Color32, Context, Rect, Response, RichText, Sense, Stroke, Ui, vec2,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+
+#[derive(Default)]
+pub(super) struct Updates {
+    app: Status<AppUpdate>,
+    data: Status<DataUpdate>,
+    probe: Option<Receiver<AppResult<store::Installation>>>,
+    initial_data: bool,
+    installed: Option<DataVersion>,
+    log_dir: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum Work {
+    Check,
+    SyncData,
+    Download(&'static str),
+}
+
+#[derive(Default)]
+enum Status<T> {
+    #[default]
+    Unconfigured,
+    Silent,
+    Working {
+        work: Work,
+        receiver: Receiver<AppResult<Self>>,
+        control: Control,
+    },
+    Checked(T),
+    Finished(&'static str, Option<DataVersion>),
+    Failed(&'static str),
+}
+
+impl Updates {
+    pub fn available(&self) -> bool {
+        matches!(&self.app, Status::Checked(update) if update.available())
+            || matches!(&self.data, Status::Checked(update) if update.available())
+    }
+
+    pub fn needs_initial_data(&self) -> bool {
+        self.probe.is_some() || self.initial_data
+    }
+    pub fn is_working(&self) -> bool {
+        self.probe.is_some() || self.app.working() || self.data.working()
+    }
+    pub fn initial_progress(&self) -> Option<Option<u8>> {
+        if let Status::Working {
+            work: Work::SyncData,
+            control,
+            ..
+        } = &self.data
+        {
+            Some(control.percent())
+        } else {
+            None
+        }
+    }
+    pub fn initial_message(&self) -> Option<(String, Color32)> {
+        if !self.initial_data {
+            return None;
+        }
+        if let Status::Failed(text) = &self.data {
+            let text = if *text == FailureKind::Incompatible.message()
+                || *text == FailureKind::AppRequired.message()
+            {
+                *text
+            } else {
+                "데이터를 불러오는데 실패했습니다"
+            };
+            Some((text.into(), AMBER))
+        } else {
+            self.data
+                .message()
+                .map(|(text, color)| (text.into(), color))
+        }
+    }
+
+    pub fn check(&mut self, ctx: &Context, dir: &Path) {
+        self.log_dir = dir.to_owned();
+        if !self.app.working() {
+            match UpdateServer::configured_app() {
+                Ok(Some(server)) => self.app.start(ctx, Work::Check, move |control| {
+                    server.app_controlled(control).map(Status::Checked)
+                }),
+                Ok(None) => self.app = Status::Unconfigured,
+                Err(error) => {
+                    windows::log(dir, &format!("업데이트 서버 설정 실패: {error}"));
+                    self.app = Status::Silent;
+                }
+            }
+        }
+        if self.probe.is_some() || self.data.working() {
+            return;
+        }
+        let root = dir.to_owned();
+        let repaint = ctx.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        self.probe = Some(receive);
+        std::thread::spawn(move || {
+            let _ = send.send(store::installation(&root));
+            repaint.request_repaint();
+        });
+    }
+
+    fn check_data(&mut self, ctx: &Context, dir: &Path, result: AppResult<store::Installation>) {
+        let installed = match result {
+            Ok(installed) => installed,
+            Err(error) => {
+                windows::log(dir, &format!("데이터 읽기 실패: {error}"));
+                self.initial_data = true;
+                self.data = Status::Failed("데이터를 불러오는데 실패했습니다");
+                return;
+            }
+        };
+        self.installed = installed.release;
+        self.initial_data = !installed.usable;
+        match UpdateServer::configured_data() {
+            Ok(Some(server)) => {
+                let root = dir.to_owned();
+                let work = if self.initial_data {
+                    Work::SyncData
+                } else {
+                    Work::Check
+                };
+                self.data.start(ctx, work, move |control| {
+                    let update = server.data_for_installation(&root, installed, control)?;
+                    if matches!(work, Work::SyncData) && update.available() {
+                        let (manifest, _) = update.install_controlled(&root, control)?;
+                        Ok(data_finished(&update, manifest.release))
+                    } else {
+                        Ok(Status::Checked(update))
+                    }
+                });
+            }
+            Ok(None) => self.data = Status::Unconfigured,
+            Err(error) => {
+                windows::log(dir, &format!("업데이트 서버 설정 실패: {error}"));
+                self.data = Status::Silent;
+            }
+        }
+    }
+    pub fn game_changed(&mut self, ctx: &Context, dir: &Path) {
+        self.probe = None;
+        self.data.cancel();
+        self.data = Status::Silent;
+        self.check(ctx, dir);
+    }
+    pub fn poll(&mut self, ctx: &Context, dir: &Path) {
+        if let Some(probe) = &self.probe {
+            let result = match probe.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("installation probe stopped".into())),
+            };
+            if let Some(result) = result {
+                self.probe = None;
+                self.check_data(ctx, dir, result);
+            }
+        }
+        self.app.poll(&self.log_dir);
+        self.data.poll(&self.log_dir);
+        match &self.data {
+            Status::Checked(update) => self.installed = update.installed,
+            Status::Finished(_, installed) => {
+                self.installed = *installed;
+                self.initial_data = false;
+            }
+            _ => (),
+        }
+    }
+    pub fn cancel(&self) {
+        self.app.cancel();
+        self.data.cancel();
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, window: &LauncherWindow, dir: &Path) {
+        let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let (app_rect, data_rect) = section_rects(bounds);
+        ui.painter()
+            .hline(bounds.x_range(), bounds.center().y, Stroke::new(1.0, LINE));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("app-update")
+                .max_rect(app_rect),
+            |ui| {
+                ui.set_clip_rect(app_rect);
+                ui.label(RichText::new("앱").size(18.0).strong());
+                status(ui, &format!("현재 버전 {APP_VERSION}"), DIM);
+                self.app.show_message(ui);
+                if let Status::Checked(update) = &self.app {
+                    if update.available() {
+                        if update_button(ui, &format!("v{} 다운로드", update.version)).clicked()
+                        {
+                            match window.pick_update_executable(update.file()) {
+                                Ok(Some(destination)) => {
+                                    let update = update.clone();
+                                    self.app.start(
+                                        ui.ctx(),
+                                        Work::Download("앱"),
+                                        move |control| {
+                                            update.download_controlled(&destination, control)?;
+                                            Ok(Status::Finished(
+                                                "최신 앱 실행파일을 저장했습니다.",
+                                                None,
+                                            ))
+                                        },
+                                    );
+                                }
+                                Ok(None) => (),
+                                Err(error) => {
+                                    windows::log(dir, &format!("앱 저장 위치 선택 실패: {error}"));
+                                    self.app = Status::Failed("앱 실행파일을 저장하지 못했습니다.");
+                                }
+                            }
+                        }
+                    } else {
+                        status(ui, "최신 버전입니다.", DIM);
+                    }
+                }
+            },
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("data-update")
+                .max_rect(data_rect),
+            |ui| {
+                ui.set_clip_rect(data_rect);
+                ui.label(RichText::new("데이터").size(18.0).strong());
+                status(
+                    ui,
+                    &self.installed.map_or_else(
+                        || "설치된 데이터 없음".to_owned(),
+                        |release| format!("현재 버전 {release}"),
+                    ),
+                    DIM,
+                );
+                self.data.show_message(ui);
+                if let Status::Checked(update) = &self.data {
+                    if update.newer_requires_app {
+                        status(
+                            ui,
+                            "더 최신 데이터를 사용하려면 앱을 업데이트하세요.",
+                            AMBER,
+                        );
+                    }
+                    if update.available() {
+                        if update_button(ui, "업데이트").clicked() {
+                            let update = update.clone();
+                            let root = dir.to_owned();
+                            self.data
+                                .start(ui.ctx(), Work::Download("데이터"), move |control| {
+                                    let (manifest, _) =
+                                        update.install_controlled(&root, control)?;
+                                    Ok(data_finished(&update, manifest.release))
+                                });
+                        }
+                    } else {
+                        status(ui, "호환되는 최신 버전입니다.", DIM);
+                    }
+                }
+            },
+        );
+    }
+}
+impl Drop for Updates {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn data_finished(update: &DataUpdate, release: Option<DataVersion>) -> Status<DataUpdate> {
+    let message = if update.newer_requires_app {
+        "호환 데이터 설치 완료 · 최신 데이터는 앱 업데이트 필요"
+    } else {
+        "데이터 업데이트를 완료했습니다."
+    };
+    Status::Finished(message, release)
+}
+
+impl<T> Status<T> {
+    fn working(&self) -> bool {
+        matches!(self, Self::Working { .. })
+    }
+    fn cancel(&self) {
+        if let Self::Working { control, .. } = self {
+            control.cancel();
+        }
+    }
+    fn message(&self) -> Option<(&str, Color32)> {
+        Some(match self {
+            Self::Unconfigured => ("서버에 연결할 수 없습니다.", AMBER),
+            Self::Working {
+                work: Work::Check, ..
+            } => ("확인 중…", DIM),
+            Self::Finished(text, _) => (text, MINT),
+            Self::Failed(text) => (text, AMBER),
+            _ => return None,
+        })
+    }
+    fn show_message(&self, ui: &mut Ui) {
+        if let Self::Working {
+            work: work @ (Work::Download(_) | Work::SyncData),
+            control,
+            ..
+        } = self
+        {
+            let name = match work {
+                Work::Download(name) => *name,
+                _ => "데이터",
+            };
+            super::layout::download_notice(ui, name, control.percent(), false);
+        } else if let Some((text, color)) = self.message() {
+            status(ui, text, color);
+        }
+    }
+}
+impl<T: Send + 'static> Status<T> {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        work: Work,
+        operation: impl FnOnce(&Control) -> AppResult<Self> + Send + 'static,
+    ) {
+        if self.working() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let control = Control::default();
+        let worker = control.clone();
+        let repaint = ctx.clone();
+        *self = match std::thread::Builder::new()
+            .name("dfo-update".into())
+            .spawn(move || {
+                let result = operation(&worker);
+                if worker.check().is_ok() {
+                    let _ = sender.send(result);
+                    repaint.request_repaint();
+                }
+            }) {
+            Ok(_) => Self::Working {
+                work,
+                receiver,
+                control,
+            },
+            Err(_) => Self::Failed("업데이트 작업이 중단됐습니다."),
+        };
+    }
+    fn poll(&mut self, dir: &Path) {
+        let Self::Working {
+            receiver, control, ..
+        } = self
+        else {
+            return;
+        };
+        if control.check().is_err() {
+            return;
+        }
+        *self = match receiver.try_recv() {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                windows::log(dir, &format!("업데이트 실패: {error}"));
+                Self::Failed(
+                    error
+                        .downcast_ref::<UpdateFailure>()
+                        .map_or("서버에 연결할 수 없습니다.", |error| {
+                            error.kind.message()
+                        }),
+                )
+            }
+            Err(TryRecvError::Disconnected) => Self::Failed("업데이트 작업이 중단됐습니다."),
+            Err(TryRecvError::Empty) => return,
+        };
+    }
+}
+fn section_rects(bounds: Rect) -> (Rect, Rect) {
+    let middle = bounds.center().y;
+    (
+        Rect::from_min_max(
+            bounds.min + vec2(0.0, 8.0),
+            egui::pos2(bounds.right(), middle - 8.0),
+        ),
+        Rect::from_min_max(
+            egui::pos2(bounds.left(), middle + 8.0),
+            bounds.max - vec2(0.0, 8.0),
+        ),
+    )
+}
+fn status(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add(egui::Label::new(RichText::new(text).size(SETTINGS_TEXT_SIZE).color(color)).truncate());
+}
+fn update_button(ui: &mut Ui, label: &str) -> Response {
+    let text = RichText::new(label).size(SETTINGS_TEXT_SIZE).color(MINT);
+    settings_button_frame(
+        ui,
+        Button::new((Atom::grow(), text, Atom::grow())),
+        true,
+        true,
+        152.0,
+    )
+}
