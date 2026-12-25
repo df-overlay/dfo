@@ -21,6 +21,7 @@ const SETTINGS_FILE: &str = "settings.json";
 #[derive(Clone, Copy, Debug)]
 pub enum TransferKind {
     Read,
+    Progress,
     Missing,
     CurrentPath,
     Write,
@@ -30,6 +31,7 @@ impl TransferKind {
     pub fn message(self) -> &'static str {
         match self {
             Self::Read => "설정 파일을 읽지 못했습니다.",
+            Self::Progress => "임무 진행도를 가져오지 못했습니다.",
             Self::Missing => "선택한 설정 파일을 찾을 수 없습니다.",
             Self::CurrentPath => "현재 경로로 파일을 내보낼 수 없습니다.",
             Self::Write => "설정 파일을 내보내지 못했습니다.",
@@ -258,11 +260,44 @@ pub fn export_file(root: &Path, destination: &Path) -> AppResult<()> {
     Ok(())
 }
 
-pub fn import_file(root: &Path, source: &Path, validate: Validator) -> AppResult<()> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Imported {
+    Settings,
+    Progress,
+}
+
+pub fn import_file(root: &Path, source: &Path, validate: Validator) -> AppResult<Imported> {
     let _lock = WriteLock::acquire(root)?;
     let bytes = read_bytes(source)
         .map_err(|error| TransferKind::Read.wrap(error))?
         .ok_or_else(|| TransferKind::Missing.wrap(missing(source).into()))?;
+    let mut document: Value = decode(source, &bytes).map_err(|e| TransferKind::Read.wrap(e))?;
+    if document["type"] == "dfo-progress" {
+        if document["version"] != 1 {
+            return Err(TransferKind::Progress.wrap("unsupported dfo-progress version".into()));
+        }
+        let mut progress = document
+            .get_mut("missionProgress")
+            .and_then(Value::as_object_mut)
+            .map(std::mem::take)
+            .ok_or_else(|| TransferKind::Progress.wrap("invalid missionProgress".into()))?;
+        edit_locked(root, validate, |data| {
+            // The last map belongs to this device. A draft belongs to the old progress.
+            progress.remove("draft");
+            progress.remove("lastMap");
+            if let Some(map) = data.mission_progress.get("lastMap") {
+                progress.insert("lastMap".into(), map.clone());
+            }
+            data.mission_progress = Value::Object(progress);
+            Ok(())
+        })
+        .map_err(|e| TransferKind::Progress.wrap(e))?;
+        logging::log(
+            root,
+            &format!("임무 진행도 가져오기 완료: {}", source.display()),
+        );
+        return Ok(Imported::Progress);
+    }
     let mut data = checked(source, &bytes, validate).map_err(|e| TransferKind::Read.wrap(e))?;
     let path = file_path(root);
     let previous = config(root).ok();
@@ -284,7 +319,7 @@ pub fn import_file(root: &Path, source: &Path, validate: Validator) -> AppResult
     if let Some(previous) = previous {
         log_config_changes(root, &previous, &data.config);
     }
-    Ok(())
+    Ok(Imported::Settings)
 }
 
 pub(crate) fn config(dir: &Path) -> AppResult<Config> {
@@ -373,8 +408,16 @@ pub fn update_mission_progress<T: DeserializeOwned + Serialize>(
 
 fn edit<T>(dir: &Path, update: impl FnOnce(&mut Settings) -> AppResult<T>) -> AppResult<T> {
     let _lock = WriteLock::acquire(dir)?;
-    let path = file_path(dir);
     let validate = *VALIDATE.get().ok_or("settings not initialized")?;
+    edit_locked(dir, validate, update)
+}
+
+fn edit_locked<T>(
+    dir: &Path,
+    validate: Validator,
+    update: impl FnOnce(&mut Settings) -> AppResult<T>,
+) -> AppResult<T> {
+    let path = file_path(dir);
     let original = read_bytes(&path)?;
     let mut data = match &original {
         Some(bytes) => checked(&path, bytes, validate)?,

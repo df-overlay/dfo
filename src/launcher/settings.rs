@@ -126,26 +126,26 @@ impl Launcher {
     pub(super) fn transfer_settings(&mut self, export: bool, ctx: &Context) {
         let result = self.window.pick_settings_file(export).and_then(|path| {
             let Some(path) = path else {
-                return Ok(false);
+                return Ok(None);
             };
             if export {
                 user_settings::export_file(&self.dir, &path)?;
-            } else {
-                user_settings::import_file(&self.dir, &path, validate_document)?;
-                self.reload_settings(ctx)?;
+                return Ok(Some("설정을 내보냈습니다."));
             }
-            Ok(true)
+            match user_settings::import_file(&self.dir, &path, validate_document)? {
+                user_settings::Imported::Settings => {
+                    self.reload_settings(ctx)?;
+                    Ok(Some("설정을 가져왔습니다."))
+                }
+                user_settings::Imported::Progress => {
+                    self.settings_state = user_settings::State::Ready;
+                    Ok(Some("임무 진행도를 가져왔습니다."))
+                }
+            }
         });
         match result {
-            Ok(true) => self.message(
-                if export {
-                    "설정을 내보냈습니다."
-                } else {
-                    "설정을 가져왔습니다."
-                },
-                false,
-            ),
-            Ok(false) => (),
+            Ok(Some(message)) => self.message(message, false),
+            Ok(None) => (),
             Err(error) => {
                 let action = if export {
                     "설정 내보내기"
@@ -365,4 +365,115 @@ pub(crate) fn validate_document(
         .validate()
         .map_err(|e| user_settings::TransferKind::Conflict.wrap(e))?;
     progress::validate_settings(progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppResult, progress::Progress, user_settings as settings, validate_document};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    #[test]
+    fn web_import_replaces_progress_and_backs_up_local_settings() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        settings::prepare(root, validate_document)?;
+        let path = settings::file_path(root);
+        let mut original: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        original["config"]["gameExecutable"] = json!(r"C:\Games\DF.exe");
+        original["config"]["mapMissionPosition"] = json!([10.0, 20.0]);
+        original["config"]["rememberMissionScreen"] = json!(false);
+        original["bindings"]["map"]["keys"] = json!([75]);
+        original["other"] = json!(true);
+        original["missionProgress"] = json!({
+            "department":[99], "seasons":{}, "lastMap":7,
+            "draft":{"revision":"old","baseline":"old","checks":{"goals":{}}}
+        });
+        let bytes = serde_json::to_vec(&original)?;
+        fs::write(&path, &bytes)?;
+        let source = root.join("dfo-progress (1).json");
+        let mut progress = json!({
+            "department":[1,2], "seasons":{"season:3":[5]},
+            "departmentObjectives":{"3":[41]}, "seasonObjectives":{"season:3":{"6":[42]}},
+            "departmentOrder":[2,1], "seasonOrder":{"season:3":[5]},
+            "acceptedFate":{"season:3":6}, "conditions":{"department":{"2":"saved"}}
+        });
+        fs::write(
+            &source,
+            serde_json::to_vec(&json!({
+                "type":"dfo-progress","version":1,"missionProgress":progress
+            }))?,
+        )?;
+        assert_eq!(
+            settings::import_file(root, &source, validate_document)?,
+            settings::Imported::Progress
+        );
+        assert_eq!(
+            fs::read(path.with_file_name("settings.backup.json"))?,
+            bytes
+        );
+        progress["lastMap"] = json!(7);
+        original["missionProgress"] = progress;
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, original);
+        let loaded = Progress::load(root)?;
+        assert!(loaded.marked(None, 1));
+        assert!(!loaded.marked(None, 99));
+        assert!(loaded.objective_marked(None, 3, 41));
+        assert!(loaded.marked(Some("season:3"), 5));
+        assert!(loaded.objective_marked(Some("season:3"), 6, 42));
+        assert_eq!(loaded.accepted_fate("season:3"), Some(6));
+        assert_eq!(loaded.last_map(), Some(7));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_imports_leave_settings_and_backup_untouched() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        settings::prepare(root, validate_document)?;
+        let path = settings::file_path(root);
+        let original = fs::read(&path)?;
+        let backup = path.with_file_name("settings.backup.json");
+        let mut prior: Value = serde_json::from_slice(&original)?;
+        prior["missionProgress"]["department"] = json!([88]);
+        let prior = serde_json::to_vec(&prior)?;
+        fs::write(&backup, &prior)?;
+        let source = root.join("dfo-progress.json");
+        for invalid in [
+            json!({"type":"dfo-progress","version":2,"missionProgress":{"department":[],"seasons":{}}}),
+            json!({"version":1,"missionProgress":{"department":[],"seasons":{}}}),
+            json!({"type":"dfo-progress","version":1,"missionProgress":{"department":[]}}),
+            json!({"type":"dfo-progress","version":1,"missionProgress":{"department":[],"seasons":{"season:1":[3]},"acceptedFate":{"season:1":3}}}),
+        ] {
+            fs::write(&source, serde_json::to_vec(&invalid)?)?;
+            assert!(settings::import_file(root, &source, validate_document).is_err());
+            assert_eq!(fs::read(&path)?, original);
+            assert_eq!(fs::read(&backup)?, prior);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn app_import_still_applies_bindings_and_keeps_local_game_path() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        settings::prepare(root, validate_document)?;
+        let path = settings::file_path(root);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        doc["config"]["gameExecutable"] = json!(r"D:\Elsewhere\DF.exe");
+        doc["bindings"]["map"]["keys"] = json!([75]);
+        doc["missionProgress"]["department"] = json!([8]);
+        let source = root.join("settings.json");
+        fs::write(&source, serde_json::to_vec(&doc)?)?;
+        assert_eq!(
+            settings::import_file(root, &source, validate_document)?,
+            settings::Imported::Settings
+        );
+        doc["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("gameExecutable");
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, doc);
+        Ok(())
+    }
 }

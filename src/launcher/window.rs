@@ -217,9 +217,13 @@ impl LauncherWindow {
             if export {
                 "설정 내보내기"
             } else {
-                "설정 가져오기"
+                "설정 또는 임무 진행도 가져오기"
             },
-            "설정 JSON (*.json)",
+            if export {
+                "설정 JSON (*.json)"
+            } else {
+                "설정 및 진행도 JSON (*.json)"
+            },
             "json",
             export.then_some("settings.json"),
         )
