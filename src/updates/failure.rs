@@ -18,7 +18,7 @@ impl FailureKind {
             Self::InvalidData => "올바르지 않은 데이터입니다.",
             Self::Incompatible => "해당 데이터는 호환되지 않습니다.",
             Self::AppRequired => "이 데이터를 사용하려면 앱을 업데이트하세요.",
-            Self::SaveApp => "앱 실행파일을 저장하지 못했습니다.",
+            Self::SaveApp => "앱 업데이트를 준비하지 못했습니다.",
         }
     }
     pub(crate) fn wrap(

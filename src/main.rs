@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod app_update;
 mod art;
 mod bindings;
 mod launcher;
@@ -107,6 +108,16 @@ fn run_overlay(dir: PathBuf, parent: u32) -> AppResult<()> {
 }
 
 fn run(dir: PathBuf, args: Vec<OsString>) -> AppResult<()> {
+    if let [mode, parent, version, digest] = args.as_slice()
+        && mode == "--apply-update"
+    {
+        return app_update::apply(
+            &dir,
+            parent.to_str().ok_or("Invalid supervisor")?.parse()?,
+            version.to_str().ok_or("Invalid version")?,
+            digest.to_str().ok_or("Invalid digest")?,
+        );
+    }
     df_overlay::settings::prepare(&dir, launcher::validate_document)?;
     df_overlay::logging::prune(&dir);
     match args.as_slice() {

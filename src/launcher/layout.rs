@@ -29,7 +29,7 @@ impl Launcher {
                     17.0,
                     if highlighted { MINT } else { DIM },
                 );
-                if back.clicked() {
+                if back.clicked() && !self.updates.restarting() {
                     self.cancel_binding_capture();
                     self.page = if matches!(self.page, Page::Setting(_)) {
                         Page::Settings
@@ -80,10 +80,14 @@ impl Launcher {
                     |ui| {
                         ui.visuals_mut().hyperlink_color = MINT;
                         ui.link(
-                            RichText::new("새로운 업데이트가 있습니다.")
-                                .size(SETTINGS_TEXT_SIZE)
-                                .color(MINT)
-                                .underline(),
+                            RichText::new(if self.updates.prepared() {
+                                "앱 업데이트 준비 완료 · 재시작하기"
+                            } else {
+                                "새로운 업데이트가 있습니다."
+                            })
+                            .size(SETTINGS_TEXT_SIZE)
+                            .color(MINT)
+                            .underline(),
                         )
                     },
                 )

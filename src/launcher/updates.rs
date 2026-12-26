@@ -1,5 +1,5 @@
 use super::{
-    AMBER, DIM, LINE, MINT, SETTINGS_TEXT_SIZE, settings_button_frame, window::LauncherWindow,
+    AMBER, DIM, LINE, MINT, SETTINGS_TEXT_SIZE, session, settings_button, settings_button_frame,
 };
 use crate::platform::windows;
 use df_format::version::DataVersion;
@@ -32,6 +32,7 @@ enum Work {
     Check,
     SyncData,
     Download(&'static str),
+    Restart,
 }
 
 #[derive(Default)]
@@ -45,14 +46,30 @@ enum Status<T> {
         control: Control,
     },
     Checked(T),
+    Prepared(T),
+    Restarting(std::process::Child),
     Finished(&'static str, Option<DataVersion>),
     Failed(&'static str),
 }
 
 impl Updates {
     pub fn available(&self) -> bool {
-        matches!(&self.app, Status::Checked(update) if update.available())
+        matches!(&self.app, Status::Checked(update) | Status::Prepared(update) if update.available())
             || matches!(&self.data, Status::Checked(update) if update.available())
+    }
+
+    pub fn app_busy(&self) -> bool {
+        matches!(
+            self.app,
+            Status::Working {
+                work: Work::Download(_) | Work::Restart,
+                ..
+            } | Status::Restarting(_)
+        )
+    }
+
+    pub fn prepared(&self) -> bool {
+        matches!(self.app, Status::Prepared(_))
     }
 
     pub fn needs_initial_data(&self) -> bool {
@@ -95,10 +112,19 @@ impl Updates {
 
     pub fn check(&mut self, ctx: &Context, dir: &Path) {
         self.log_dir = dir.to_owned();
-        if !self.app.working() {
+        if self.restarting() {
+            return;
+        }
+        if !self.app.working() && !self.prepared() {
+            let root = dir.to_owned();
             match UpdateServer::configured_app() {
                 Ok(Some(server)) => self.app.start(ctx, Work::Check, move |control| {
-                    server.app_controlled(control).map(Status::Checked)
+                    let update = server.app_controlled(control)?;
+                    Ok(if update.prepared(&root) {
+                        Status::Prepared(update)
+                    } else {
+                        Status::Checked(update)
+                    })
                 }),
                 Ok(None) => self.app = Status::Unconfigured,
                 Err(error) => {
@@ -163,7 +189,7 @@ impl Updates {
         self.data = Status::Silent;
         self.check(ctx, dir);
     }
-    pub fn poll(&mut self, ctx: &Context, dir: &Path) {
+    pub fn poll(&mut self, ctx: &Context, dir: &Path, supervisor: u32, hwnd: usize) {
         if let Some(probe) = &self.probe {
             let result = match probe.try_recv() {
                 Ok(result) => Some(result),
@@ -175,7 +201,15 @@ impl Updates {
                 self.check_data(ctx, dir, result);
             }
         }
+        let waiting = matches!(self.app, Status::Restarting(_));
         self.app.poll(&self.log_dir);
+        if let Status::Restarting(child) = &mut self.app {
+            let approved = waiting || session::set_updater(supervisor, hwnd, child.id());
+            if !approved || !matches!(child.try_wait(), Ok(None)) {
+                session::set_updater(supervisor, hwnd, 0);
+                self.app = Status::Failed("앱을 교체할 수 없습니다. 폴더 권한을 확인하세요.");
+            }
+        }
         self.data.poll(&self.log_dir);
         match &self.data {
             Status::Checked(update) => self.installed = update.installed,
@@ -191,7 +225,24 @@ impl Updates {
         self.data.cancel();
     }
 
-    pub fn show(&mut self, ui: &mut Ui, window: &LauncherWindow, dir: &Path) {
+    pub fn restarting(&self) -> bool {
+        matches!(
+            self.app,
+            Status::Working {
+                work: Work::Restart,
+                ..
+            } | Status::Restarting(_)
+        )
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        dir: &Path,
+        supervisor: u32,
+        overlay_running: bool,
+    ) -> bool {
+        let mut later = false;
         let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         let (app_rect, data_rect) = section_rects(bounds);
         ui.painter()
@@ -205,35 +256,67 @@ impl Updates {
                 ui.label(RichText::new("앱").size(18.0).strong());
                 status(ui, &format!("현재 버전 {APP_VERSION}"), DIM);
                 self.app.show_message(ui);
-                if let Status::Checked(update) = &self.app {
-                    if update.available() {
-                        if update_button(ui, &format!("v{} 다운로드", update.version)).clicked()
+                match &self.app {
+                    Status::Checked(update) => {
+                        if !update.available() {
+                            status(ui, "최신 버전입니다.", DIM);
+                        } else if update_button(ui, &format!("v{} 업데이트", update.version))
+                            .clicked()
                         {
-                            match window.pick_update_executable(update.file()) {
-                                Ok(Some(destination)) => {
-                                    let update = update.clone();
-                                    self.app.start(
-                                        ui.ctx(),
-                                        Work::Download("앱"),
-                                        move |control| {
-                                            update.download_controlled(&destination, control)?;
-                                            Ok(Status::Finished(
-                                                "최신 앱 실행파일을 저장했습니다.",
-                                                None,
-                                            ))
-                                        },
-                                    );
-                                }
-                                Ok(None) => (),
-                                Err(error) => {
-                                    windows::log(dir, &format!("앱 저장 위치 선택 실패: {error}"));
-                                    self.app = Status::Failed("앱 실행파일을 저장하지 못했습니다.");
-                                }
-                            }
+                            let update = update.clone();
+                            let root = dir.to_owned();
+                            self.app
+                                .start(ui.ctx(), Work::Download("앱"), move |control| {
+                                    update.prepare(&root, control)?;
+                                    Ok(Status::Prepared(update))
+                                });
                         }
-                    } else {
-                        status(ui, "최신 버전입니다.", DIM);
                     }
+                    Status::Prepared(update) => {
+                        let busy = self.probe.is_some()
+                            || matches!(
+                                self.data,
+                                Status::Working {
+                                    work: Work::Download(_) | Work::SyncData,
+                                    ..
+                                }
+                            );
+                        if overlay_running {
+                            status(ui, "오버레이 종료 후 런처에서 재시작하세요.", AMBER);
+                        } else if busy {
+                            status(ui, "데이터 처리 후 재시작할 수 있습니다.", DIM);
+                        } else {
+                            status(
+                                ui,
+                                &format!("v{} 업데이트가 준비됐습니다.", update.version),
+                                MINT,
+                            );
+                        }
+                        let restart = ui
+                            .horizontal(|ui| {
+                                let restart = settings_button(
+                                    ui,
+                                    "지금 재시작",
+                                    !overlay_running && !busy,
+                                    true,
+                                    152.0,
+                                )
+                                .clicked();
+                                later = settings_button(ui, "나중에", true, false, 112.0).clicked();
+                                restart
+                            })
+                            .inner;
+                        if restart {
+                            let root = dir.to_owned();
+                            let update = update.clone();
+                            self.app.start(ui.ctx(), Work::Restart, move |control| {
+                                control.check()?;
+                                let child = update.restart(&root, supervisor)?;
+                                Ok(Status::Restarting(child))
+                            });
+                        }
+                    }
+                    _ => (),
                 }
             },
         );
@@ -262,7 +345,7 @@ impl Updates {
                         );
                     }
                     if update.available() {
-                        if update_button(ui, "업데이트").clicked() {
+                        if !self.restarting() && update_button(ui, "업데이트").clicked() {
                             let update = update.clone();
                             let root = dir.to_owned();
                             self.data
@@ -278,6 +361,7 @@ impl Updates {
                 }
             },
         );
+        later
     }
 }
 impl Drop for Updates {
@@ -297,7 +381,7 @@ fn data_finished(update: &DataUpdate, release: Option<DataVersion>) -> Status<Da
 
 impl<T> Status<T> {
     fn working(&self) -> bool {
-        matches!(self, Self::Working { .. })
+        matches!(self, Self::Working { .. } | Self::Restarting(_))
     }
     fn cancel(&self) {
         if let Self::Working { control, .. } = self {
@@ -310,6 +394,11 @@ impl<T> Status<T> {
             Self::Working {
                 work: Work::Check, ..
             } => ("확인 중…", DIM),
+            Self::Working {
+                work: Work::Restart,
+                ..
+            }
+            | Self::Restarting(_) => ("재시작 준비 중…", DIM),
             Self::Finished(text, _) => (text, MINT),
             Self::Failed(text) => (text, AMBER),
             _ => return None,

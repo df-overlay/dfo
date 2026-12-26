@@ -15,7 +15,7 @@ fn pid_of(hwnd: HWND) -> u32 {
     pid
 }
 
-fn executable_of(pid: u32) -> Option<PathBuf> {
+pub(crate) fn executable_of(pid: u32) -> Option<PathBuf> {
     if pid == 0 {
         return None;
     }

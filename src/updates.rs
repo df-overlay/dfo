@@ -8,6 +8,7 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::Path};
+mod app;
 mod failure;
 mod releases;
 pub use failure::{FailureKind, UpdateFailure};
@@ -197,36 +198,6 @@ impl Artifact {
 pub struct AppUpdate {
     pub version: Version,
     artifact: Artifact,
-}
-
-impl AppUpdate {
-    pub fn available(&self) -> bool {
-        self.version.cmp_precedence(&current_app_version()).is_gt()
-    }
-
-    pub fn file(&self) -> &str {
-        &self.artifact.file
-    }
-
-    pub fn download_controlled(&self, destination: &Path, control: &Control) -> AppResult<()> {
-        control.check()?;
-        if !self.available() {
-            return Err("현재 앱보다 최신 버전이 없습니다.".into());
-        }
-        if !destination
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        {
-            return Err(
-                FailureKind::InvalidFile.wrap("새 앱을 저장할 .exe 파일을 지정하세요.".into())
-            );
-        }
-        let bytes = self
-            .artifact
-            .download(MAX_APP_BYTES, control, FailureKind::InvalidFile)?;
-        FailureKind::SaveApp.result(save_download(destination, &bytes, control))
-    }
 }
 
 #[derive(Clone)]

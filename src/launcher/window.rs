@@ -229,15 +229,6 @@ impl LauncherWindow {
         )
     }
 
-    pub fn pick_update_executable(&self, file: &str) -> AppResult<Option<PathBuf>> {
-        self.pick_file(
-            "새 실행 파일 저장",
-            "Windows 실행 파일 (*.exe)",
-            "exe",
-            Some(file),
-        )
-    }
-
     fn pick_file(
         &self,
         title: &str,

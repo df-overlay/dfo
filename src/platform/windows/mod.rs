@@ -4,6 +4,7 @@ mod settings;
 mod surface;
 
 pub use df_overlay::logging::{install_panic_hook, log};
+pub(crate) use game_window::executable_of;
 use game_window::{GameWindow, is_cloaked};
 pub use game_window::{focus_game, running_china_game};
 use settings::SettingsWatch;

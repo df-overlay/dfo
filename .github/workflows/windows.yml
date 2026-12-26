@@ -49,6 +49,10 @@ jobs:
           [IO.File]::WriteAllBytes("$keys/signing.pub", [Convert]::FromBase64String($env:SIGNING_PUBLIC_KEY))
           [IO.File]::WriteAllBytes("$keys/content.id", [Convert]::FromBase64String($env:CONTENT_ID))
           [IO.File]::WriteAllBytes("$keys/content.key", [Convert]::FromBase64String($env:CONTENT_KEY))
+          cargo test --release --locked --lib updates::app::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked --bin df-overlay app_update::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --bin df-overlay
       - name: Save df-overlay.exe
         uses: actions/upload-artifact@v7

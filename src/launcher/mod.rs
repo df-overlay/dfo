@@ -90,6 +90,7 @@ pub struct Launcher {
     automatic_game: Option<DetectedInstallation>,
     updates: updates::Updates,
     supervisor: u32,
+    first_frame: bool,
     supervisor_handle: std::os::windows::io::OwnedHandle,
     supervisor_failure: Option<&'static str>,
     hwnd: usize,
@@ -107,7 +108,9 @@ impl Launcher {
         supervisor: u32,
         start_failed: bool,
     ) -> AppResult<Self> {
-        let mut notice = start_failed.then(|| (START_FAILED.into(), true));
+        let mut notice = start_failed
+            .then(|| (START_FAILED.into(), true))
+            .or_else(crate::app_update::notice);
         let bindings = Bindings::load(&dir).unwrap_or_else(|error| {
             windows::log(&dir, &format!("저장된 단축키 읽기 실패: {error}"));
             notice = Some(("저장된 단축키를 읽지 못했습니다.".into(), true));
@@ -132,6 +135,7 @@ impl Launcher {
             discovery: None,
             automatic_game: None,
             updates: updates::Updates::default(),
+            first_frame: true,
             supervisor_handle: windows::watch_process(supervisor)?,
             supervisor_failure: None,
             supervisor,
@@ -205,7 +209,7 @@ impl Launcher {
     }
 
     fn can_start(&self) -> bool {
-        !self.overlay_running && !self.updates.needs_initial_data()
+        !self.overlay_running && !self.updates.needs_initial_data() && !self.updates.app_busy()
     }
 
     fn header(&mut self, ui: &mut Ui) {
@@ -321,7 +325,8 @@ impl eframe::App for Launcher {
             return;
         }
         self.poll_discovery();
-        self.updates.poll(ctx, &self.dir);
+        self.updates
+            .poll(ctx, &self.dir, self.supervisor, self.hwnd);
         self.read_binding_capture();
         match session::status(self.supervisor) {
             Some((active, failure)) => {
@@ -348,5 +353,8 @@ impl eframe::App for Launcher {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw_launcher(ui);
+        if self.first_frame && session::launcher_ready(self.supervisor) {
+            self.first_frame = false;
+        }
     }
 }

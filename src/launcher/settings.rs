@@ -28,7 +28,14 @@ impl Launcher {
             SettingsTab::Game => self.game_settings(ui),
             SettingsTab::Keys => self.key_settings(ui),
             SettingsTab::Management => self.manage_settings(ui),
-            SettingsTab::Updates => self.updates.show(ui, &self.window, &self.dir),
+            SettingsTab::Updates => {
+                if self
+                    .updates
+                    .show(ui, &self.dir, self.supervisor, self.overlay_running)
+                {
+                    self.page = Page::Home;
+                }
+            }
         }
     }
 

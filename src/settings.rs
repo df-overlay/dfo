@@ -282,7 +282,6 @@ pub fn import_file(root: &Path, source: &Path, validate: Validator) -> AppResult
             .map(std::mem::take)
             .ok_or_else(|| TransferKind::Progress.wrap("invalid missionProgress".into()))?;
         edit_locked(root, validate, |data| {
-            // The last map belongs to this device. A draft belongs to the old progress.
             progress.remove("draft");
             progress.remove("lastMap");
             if let Some(map) = data.mission_progress.get("lastMap") {
