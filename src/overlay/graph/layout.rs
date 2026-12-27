@@ -46,15 +46,36 @@ impl MissionGraph {
     pub(super) fn layout_department(
         &mut self,
         missions: &[Mission],
-        main_type: u64,
+        catalog: &Catalog,
         is_open: impl Fn(u64) -> bool,
     ) {
-        let main: Vec<_> = self
+        let positions: Option<Vec<_>> = self
             .nodes
             .iter()
-            .map(|node| missions[node.row].quest_type == main_type)
+            .map(|node| catalog.mission_layout.get(&missions[node.row].quest_id))
             .collect();
-        let positions = department_positions(&main, &self.edges);
+        let positions: Vec<(usize, f32)> = if let Some(points) = positions {
+            let top = points.iter().map(|p| p.y).min().unwrap_or(0);
+            points
+                .into_iter()
+                .map(|p| {
+                    (
+                        p.column,
+                        (p.y as f32 - top as f32) * NODE_SIZE.y / GAME_CARD_HEIGHT,
+                    )
+                })
+                .collect()
+        } else {
+            let main: Vec<_> = self
+                .nodes
+                .iter()
+                .map(|node| missions[node.row].quest_type == catalog.rules.main_type)
+                .collect();
+            department_positions(&main, &self.edges)
+                .into_iter()
+                .map(|(column, lane)| (column, lane as f32 * ROW_STEP * 0.5))
+                .collect()
+        };
         let columns = positions
             .iter()
             .map(|&(column, _)| column + 1)
@@ -78,17 +99,23 @@ impl MissionGraph {
                 start
             })
             .collect();
-        for (node, (column, lane)) in self.nodes.iter_mut().zip(positions) {
+        for (node, (column, y)) in self.nodes.iter_mut().zip(positions) {
             let size = node.size();
             node.position = pos2(
                 starts[column] + (widths[column] - size.x) * 0.5,
-                MARGIN + lane as f32 * ROW_STEP * 0.5 + (NODE_SIZE.y - size.y) * 0.5,
+                MARGIN + y + (NODE_SIZE.y - size.y) * 0.5,
             );
         }
     }
 
     pub(super) fn layout_season(&mut self, app: &OverlayApp) {
         let missions = app.missions();
+        let positions: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|node| app.catalog.mission_layout.get(&missions[node.row].quest_id))
+            .collect();
+        let column = |&i: &usize| positions[i].map(|p| p.column);
         let indices: HashMap<_, _> = self
             .nodes
             .iter()
@@ -111,11 +138,12 @@ impl MissionGraph {
             .filter(|entry| entry.kind == "group")
         {
             let quests: Vec<u64> = serde_json::from_str(&entry.quest_ids).unwrap_or_default();
-            let nodes: Vec<_> = quests
+            let mut nodes: Vec<_> = quests
                 .iter()
                 .filter_map(|id| indices.get(id).copied())
                 .filter(|node| placed.insert(*node))
                 .collect();
+            nodes.sort_by_key(column);
             let Some(&first) = nodes.first() else {
                 continue;
             };
@@ -132,16 +160,21 @@ impl MissionGraph {
             } else {
                 None
             };
-            self.add_group(title, badge, count, &nodes);
+            let position = positions[first].filter(|_| self.stage.is_some()).map(|p| {
+                p.y as f32 * NODE_SIZE.y / GAME_CARD_HEIGHT - (GROUP_SIZE.y - NODE_SIZE.y) * 0.5
+            });
+            self.add_group(title, badge, count, &nodes, position);
         }
         for (title, rows) in app.mission_groups() {
-            let nodes: Vec<_> = rows
+            let mut nodes: Vec<_> = rows
                 .into_iter()
                 .filter_map(|row| indices.get(&missions[row].quest_id).copied())
                 .filter(|node| placed.insert(*node))
                 .collect();
-            self.add_group(&title, None, None, &nodes);
+            nodes.sort_by_key(column);
+            self.add_group(&title, None, None, &nodes, None);
         }
+        self.groups.sort_by(|a, b| a.top.total_cmp(&b.top));
     }
 
     fn add_group(
@@ -150,19 +183,25 @@ impl MissionGraph {
         badge: Option<(String, Color32)>,
         count: Option<(MissionIcon, u64)>,
         nodes: &[usize],
+        position: Option<f32>,
     ) {
         let Some(&first) = nodes.first() else {
             return;
         };
-        let top = self.groups.last().map_or(MARGIN + 12.0, |previous| {
-            previous.top
-                + GROUP_ROW_STEP
-                + if previous.is_main() {
-                    MAIN_ROW_GAP
-                } else {
-                    0.0
-                }
-        });
+        let start = MARGIN + 12.0;
+        let top = match (position, self.groups.last()) {
+            (Some(y), _) => start + y,
+            (None, Some(previous)) => {
+                previous.top
+                    + GROUP_ROW_STEP
+                    + if previous.is_main() {
+                        MAIN_ROW_GAP
+                    } else {
+                        0.0
+                    }
+            }
+            (None, None) => start,
+        };
         let group = Group {
             title: title.into(),
             badge,

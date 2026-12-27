@@ -5,6 +5,7 @@ use crate::art::MissionIcon;
 use egui::{Align2, Pos2, Sense, StrokeKind, Vec2};
 
 const NODE_SIZE: Vec2 = vec2(238.0, 70.0);
+const GAME_CARD_HEIGHT: f32 = 140.0;
 const LOCKED_NODE_SIZE: Vec2 = vec2(50.0, 50.0);
 const GROUP_SIZE: Vec2 = vec2(300.0, 95.0);
 const COLUMN_GAP: f32 = 56.0;
@@ -233,9 +234,7 @@ impl OverlayApp {
         let mut graph =
             MissionGraph::new(title.into(), stage, self.missions(), &rows, &self.catalog);
         if self.tab == Tab::Department {
-            graph.layout_department(self.missions(), self.catalog.rules.main_type, |id| {
-                self.mission_open(id)
-            });
+            graph.layout_department(self.missions(), &self.catalog, |id| self.mission_open(id));
         } else {
             graph.layout_season(self);
         }
