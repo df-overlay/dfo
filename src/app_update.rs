@@ -1,4 +1,7 @@
+mod recovery;
 mod replacement;
+mod startup;
+pub use recovery::{recover, retry_recovery};
 
 use crate::{launcher::session, platform::windows};
 use df_overlay::{
@@ -6,6 +9,7 @@ use df_overlay::{
     updates::{APP_VERSION, AppUpdate},
 };
 use replacement::Replacement;
+use startup::StartupJob;
 use std::{
     fs,
     os::windows::io::AsRawHandle,
@@ -45,18 +49,44 @@ pub fn apply(root: &Path, parent: u32, version: &str, digest: &str) -> AppResult
     if unsafe { WaitForSingleObject(supervisor.as_raw_handle(), 30_000) } != WAIT_OBJECT_0 {
         return Err("DFO 종료를 확인할 수 없습니다.".into());
     }
-    replacement.apply(relaunch)
+    replacement.apply(root, relaunch)
+}
+
+#[derive(Debug)]
+struct ExitUnconfirmed;
+
+impl std::fmt::Display for ExitUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("새 런처의 종료를 확인할 수 없어 복구를 보류했습니다.")
+    }
+}
+
+impl std::error::Error for ExitUnconfirmed {}
+
+pub fn join_startup(helper: u32) -> AppResult<()> {
+    startup::join(helper)
 }
 
 fn relaunch(target: &Path, rollback: bool) -> AppResult<()> {
-    let mut child = Command::new(target)
+    let mut command = Command::new(target);
+    let job = if rollback {
+        None
+    } else {
+        command
+            .arg("--update-start")
+            .arg(std::process::id().to_string());
+        Some(StartupJob::create()?)
+    };
+    let mut child = command
         .env(HELPER, std::process::id().to_string())
         .env(RESULT, if rollback { "restored" } else { "updated" })
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Err(format!("새 런처 시작 실패 ({status})").into());
+    let failure: Box<dyn std::error::Error + Send + Sync> = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break format!("새 런처 시작 실패 ({status})").into(),
+            Err(error) => break error.into(),
+            Ok(None) => (),
         }
         if session::launcher_started(child.id()) {
             return Ok(());
@@ -65,14 +95,16 @@ fn relaunch(target: &Path, rollback: bool) -> AppResult<()> {
             if rollback {
                 return Err("이전 런처의 시작을 확인하지 못했습니다.".into());
             }
-            session::exit(child.id());
-            unsafe {
-                WaitForSingleObject(child.as_raw_handle(), 5_000);
-            }
-            return Err("새 런처가 응답하지 않습니다.".into());
+            break "새 런처가 응답하지 않습니다.".into();
         }
         thread::sleep(Duration::from_millis(100));
+    };
+    if let Some(job) = job
+        && !job.stop(&mut child)
+    {
+        return Err(ExitUnconfirmed.into());
     }
+    Err(failure)
 }
 
 pub fn notice() -> Option<(String, bool)> {

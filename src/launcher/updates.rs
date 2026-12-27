@@ -90,7 +90,7 @@ impl Updates {
             None
         }
     }
-    pub fn initial_message(&self) -> Option<(String, Color32)> {
+    pub fn initial_message(&self) -> Option<(&str, Color32)> {
         if !self.initial_data {
             return None;
         }
@@ -102,11 +102,9 @@ impl Updates {
             } else {
                 "데이터를 불러오는데 실패했습니다"
             };
-            Some((text.into(), AMBER))
+            Some((text, AMBER))
         } else {
-            self.data
-                .message()
-                .map(|(text, color)| (text.into(), color))
+            self.data.message()
         }
     }
 

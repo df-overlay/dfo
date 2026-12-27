@@ -217,8 +217,11 @@ impl Launcher {
     }
 
     fn home(&mut self, ui: &mut Ui) {
+        let extra_row = (self.notice.is_some() || self.updates.available())
+            && (self.updates.initial_progress().is_some()
+                || self.updates.initial_message().is_some());
         ui.vertical_centered(|ui| {
-            ui.add_space(28.0);
+            ui.add_space(if extra_row { 16.0 } else { 28.0 });
 
             ui.add(
                 egui::Image::new((self.logo.id(), vec2(216.0, 126.0)))
@@ -238,7 +241,7 @@ impl Launcher {
                 egui::Image::new((self.version.id(), self.version.size_vec2() * 2.0))
                     .alt_text(format!("v{}", df_overlay::updates::APP_VERSION)),
             );
-            ui.add_space(26.0);
+            ui.add_space(if extra_row { 14.0 } else { 26.0 });
             let width = ui.available_width().min(304.0);
             if self.overlay_running {
                 if primary(ui, "종료", true, width).clicked() {

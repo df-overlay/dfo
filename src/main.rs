@@ -118,10 +118,31 @@ fn run(dir: PathBuf, args: Vec<OsString>) -> AppResult<()> {
             digest.to_str().ok_or("Invalid digest")?,
         );
     }
+    if let [mode, pid] = args.as_slice()
+        && mode == "--recover-update"
+    {
+        return app_update::recover(&dir, pid.to_str().ok_or("Invalid supervisor")?.parse()?);
+    }
+    let trial = if let [mode, pid] = args.as_slice()
+        && mode == "--update-start"
+    {
+        app_update::join_startup(pid.to_str().ok_or("Invalid helper")?.parse()?)?;
+        true
+    } else {
+        false
+    };
+    if args.is_empty() {
+        match app_update::retry_recovery(&dir) {
+            Ok(true) => return Ok(()),
+            Ok(false) => (),
+            Err(error) => log(&dir, &format!("업데이트 복구 보류: {error}")),
+        }
+    }
     df_overlay::settings::prepare(&dir, launcher::validate_document)?;
     df_overlay::logging::prune(&dir);
     match args.as_slice() {
         [] => launcher::session::run(dir),
+        _ if trial => launcher::session::run(dir),
         [mode, parent, start_failed] if mode == "--launcher" => {
             let parent = parent
                 .to_str()

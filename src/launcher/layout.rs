@@ -56,20 +56,9 @@ impl Launcher {
     }
 
     pub(super) fn home_notice(&mut self, ui: &mut Ui) {
-        if let Some(message) = self.supervisor_failure
-            && self
-                .notice
-                .as_ref()
-                .is_some_and(|(text, _)| text == message)
-        {
-            centered_notice(ui, Some((message, AMBER)));
-            return;
-        }
-        if let Some(percent) = self.updates.initial_progress() {
-            download_notice(ui, "데이터", percent, true);
-            return;
-        }
-        if self.notice.is_none() && self.updates.available() {
+        if let Some((text, error)) = &self.notice {
+            centered_notice(ui, Some((text, if *error { AMBER } else { MINT })));
+        } else if self.updates.available() {
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
             let link = ui
@@ -81,7 +70,7 @@ impl Launcher {
                         ui.visuals_mut().hyperlink_color = MINT;
                         ui.link(
                             RichText::new(if self.updates.prepared() {
-                                "앱 업데이트 준비 완료 · 재시작하기"
+                                "앱 업데이트 준비 완료 - 재시작하기"
                             } else {
                                 "새로운 업데이트가 있습니다."
                             })
@@ -95,19 +84,14 @@ impl Launcher {
             if link.clicked() {
                 self.page = Page::Setting(SettingsTab::Updates);
             }
-            return;
         }
-        let message = self.updates.initial_message().or_else(|| {
-            self.notice
-                .as_ref()
-                .map(|(text, error)| (text.clone(), if *error { AMBER } else { MINT }))
-        });
-        centered_notice(
-            ui,
-            message
-                .as_ref()
-                .map(|(text, color)| (text.as_str(), *color)),
-        );
+        if let Some(percent) = self.updates.initial_progress() {
+            download_notice(ui, "데이터", percent, true);
+        } else if let Some((text, color)) = self.updates.initial_message() {
+            centered_notice(ui, Some((text, color)));
+        } else if self.notice.is_none() && !self.updates.available() {
+            centered_notice(ui, None);
+        }
     }
 
     pub(super) fn settings_notice(&self, ui: &mut Ui) {
