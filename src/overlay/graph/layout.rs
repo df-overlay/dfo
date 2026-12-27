@@ -110,6 +110,18 @@ impl MissionGraph {
 
     pub(super) fn layout_season(&mut self, app: &OverlayApp) {
         let missions = app.missions();
+        for node in &mut self.nodes {
+            node.state = if app.mission_open(missions[node.row].quest_id) {
+                NodeState::Open
+            } else {
+                NodeState::Locked
+            };
+        }
+        if app.season_section == SeasonSection::Fate {
+            let nodes: Vec<_> = (0..self.nodes.len()).collect();
+            self.add_group("운명의 계약", None, None, &nodes, None);
+            return;
+        }
         let positions: Vec<_> = self
             .nodes
             .iter()
@@ -122,13 +134,6 @@ impl MissionGraph {
             .enumerate()
             .map(|(node, item)| (missions[item.row].quest_id, node))
             .collect();
-        for node in &mut self.nodes {
-            node.state = if app.mission_open(missions[node.row].quest_id) {
-                NodeState::Open
-            } else {
-                NodeState::Locked
-            };
-        }
         let mut placed = HashSet::new();
         for entry in app
             .catalog

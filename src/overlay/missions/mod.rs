@@ -195,17 +195,17 @@ impl OverlayApp {
 
     pub(super) fn mission_groups(&self) -> Vec<(String, Vec<usize>)> {
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        if self.tab == Tab::Season && self.season_section == SeasonSection::Fate {
+            if !self.visible_rows.is_empty() {
+                groups.push(("운명의 계약".into(), self.visible_rows.clone()));
+            }
+            return groups;
+        }
         for &index in &self.visible_rows {
             let quest = &self.missions()[index];
             let label = if self.tab == Tab::Season {
                 self.season_groups.get(&quest.quest_id).map_or_else(
-                    || {
-                        if quest.quest_type == self.catalog.rules.fate_type {
-                            "운명의 계약".into()
-                        } else {
-                            "기타 시즌 임무".into()
-                        }
-                    },
+                    || "기타 시즌 임무".into(),
                     |&group| {
                         let row = &self.catalog.data.season_menu[group];
                         preferred(&row.ko_name, &row.cn_name, &row.id).into()
@@ -237,14 +237,6 @@ impl OverlayApp {
             }
         }
         for (_, rows) in &mut groups {
-            if self.tab == Tab::Season && self.season_section == SeasonSection::Fate {
-                rows.sort_by_key(|&index| {
-                    let id = self.missions()[index].quest_id;
-                    let column = self.catalog.mission_layout.get(&id).map_or(0, |p| p.column);
-                    (column, id)
-                });
-                continue;
-            }
             rows.sort_by_key(|&index| {
                 let id = self.missions()[index].quest_id;
                 let group = (self.tab == Tab::Season)

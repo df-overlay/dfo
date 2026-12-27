@@ -321,6 +321,12 @@ impl OverlayApp {
                 included.then_some(index)
             })
             .collect();
+        if self.tab == Tab::Season && self.season_section == SeasonSection::Fate {
+            let missions = &self.catalog.data.season_missions;
+            let layout = &self.catalog.mission_layout;
+            self.visible_rows
+                .sort_by_key(|&index| layout.get(&missions[index].quest_id).map(|p| p.column));
+        }
         if self
             .selected
             .is_none_or(|index| !self.visible_rows.contains(&index))
