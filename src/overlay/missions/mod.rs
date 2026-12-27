@@ -237,6 +237,14 @@ impl OverlayApp {
             }
         }
         for (_, rows) in &mut groups {
+            if self.tab == Tab::Season && self.season_section == SeasonSection::Fate {
+                rows.sort_by_key(|&index| {
+                    let id = self.missions()[index].quest_id;
+                    let column = self.catalog.mission_layout.get(&id).map_or(0, |p| p.column);
+                    (column, id)
+                });
+                continue;
+            }
             rows.sort_by_key(|&index| {
                 let id = self.missions()[index].quest_id;
                 let group = (self.tab == Tab::Season)
