@@ -112,7 +112,7 @@ pub fn installation(root: &Path) -> AppResult<Installation> {
     recover_install(root, &data)?;
     let manifest = installed(&data)?;
     let usable = if let Some(manifest) = &manifest {
-        app_supports(manifest) && intact(&data, manifest)?
+        check_manifest(manifest).is_ok() && intact(&data, manifest)?
     } else {
         false
     };
@@ -122,16 +122,15 @@ pub fn installation(root: &Path) -> AppResult<Installation> {
     })
 }
 
-fn app_supports(manifest: &Manifest) -> bool {
-    manifest.schema_version == SCHEMA_VERSION
-        && semver::Version::parse(&manifest.min_app_version).is_ok_and(|min| {
-            !crate::updates::current_app_version()
-                .cmp_precedence(&min)
-                .is_lt()
-        })
+fn check_manifest(manifest: &Manifest) -> AppResult<()> {
+    crate::updates::check_data_compatibility(
+        manifest.release,
+        manifest.schema_version,
+        &manifest.min_app_version,
+    )
 }
 
-fn read_data<T>(root: &Path, read: impl FnOnce(&Path) -> AppResult<T>) -> AppResult<T> {
+fn read_data<T>(root: &Path, read: impl FnOnce(&Path, Manifest) -> AppResult<T>) -> AppResult<T> {
     let data = data_directory(root);
     let lock = data_lock(root)?;
     lock.lock_shared()?;
@@ -140,24 +139,25 @@ fn read_data<T>(root: &Path, read: impl FnOnce(&Path) -> AppResult<T>) -> AppRes
         lock.lock()?;
         recover_install(root, &data)?;
     }
-    read(&data)
+    let manifest = runtime::read_manifest(&data)?;
+    check_manifest(&manifest)?;
+    read(&data, manifest)
 }
 
 pub fn active(root: &Path) -> AppResult<Manifest> {
-    read_data(root, runtime::read_manifest)
+    read_data(root, |_, manifest| Ok(manifest))
 }
 
 pub fn load_active(root: &Path) -> AppResult<(Manifest, Catalog)> {
-    read_data(root, |data| {
-        let manifest = runtime::read_manifest(data)?;
+    read_data(root, |data, manifest| {
         let missions = runtime::read_missions(data, &manifest)?;
         Ok((manifest, missions))
     })
 }
 
 pub fn load_settings(root: &Path) -> AppResult<SettingsData> {
-    read_data(root, |data| {
-        runtime::read_settings(data, &runtime::read_manifest(data)?)
+    read_data(root, |data, manifest| {
+        runtime::read_settings(data, &manifest)
     })
 }
 
@@ -182,6 +182,11 @@ pub(crate) fn install_checked_package_controlled(
         "서명된 데이터 묶음이 현재 게임 버전용으로 제작되지 않았습니다.",
     ))?;
     let summary = catalog.summary();
+    crate::updates::check_data_compatibility(
+        expected_release,
+        summary.schema_version,
+        min_app_version,
+    )?;
     let lock = data_lock(root)?;
     lock.lock()?;
     control.check()?;
@@ -192,7 +197,8 @@ pub(crate) fn install_checked_package_controlled(
         let repairing = replacing == Some(current.release) && current.release >= release;
         let damaged = repairing && !intact(&data, &current)?;
         require(
-            current.release <= release || (repairing && (damaged || !app_supports(&current))),
+            current.release <= release
+                || (repairing && (damaged || check_manifest(&current).is_err())),
             "현재 설치된 번역보다 배포 번호가 낮습니다.",
         )?;
         require(
@@ -234,4 +240,51 @@ fn replace_data(
         }
         Ok(())
     })
+}
+
+#[test]
+fn intact_but_obsolete_installation_cannot_start() -> AppResult<()> {
+    let root = tempfile::tempdir()?;
+    let data = data_directory(root.path());
+    fs::create_dir(&data)?;
+    let hash = format!("{:x}", Sha256::digest(b"{}"));
+    for file in [
+        runtime::MISSIONS_FILE,
+        runtime::SETTINGS_FILE,
+        df_format::catalog::FONT_FILE,
+    ] {
+        fs::write(data.join(file), b"{}")?;
+    }
+    let manifest = Manifest {
+        release: "2000.01.01".parse()?,
+        revision: hash.clone(),
+        schema_version: SCHEMA_VERSION,
+        wegame_build_id: String::new(),
+        min_app_version: crate::updates::APP_VERSION.to_owned(),
+        chinese_font_sha256: hash.clone(),
+        missions_sha256: hash.clone(),
+        settings_sha256: hash,
+    };
+    fs::write(
+        data.join(runtime::MANIFEST_FILE),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    assert!(intact(&data, &manifest)?);
+    let state = installation(root.path())?;
+    assert_eq!(state.release, Some(manifest.release));
+    assert!(!state.usable);
+    for error in [
+        active(root.path()).err(),
+        load_active(root.path()).err(),
+        load_settings(root.path()).err(),
+    ] {
+        assert_eq!(
+            error
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<crate::updates::UpdateFailure>())
+                .map(|e| e.kind),
+            Some(crate::updates::FailureKind::Incompatible)
+        );
+    }
+    Ok(())
 }

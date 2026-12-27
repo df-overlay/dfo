@@ -358,10 +358,8 @@ fn compatible(
         {
             continue;
         }
-        let needs_app = current_app_version().cmp_precedence(&minimum).is_lt()
-            || range.max_data_version.is_some_and(|max| release > max);
-        if needs_app || manifest.schema_version != store::SCHEMA_VERSION {
-            newer_requires_app |= needs_app || manifest.schema_version > store::SCHEMA_VERSION;
+        if let Err(kind) = range.check(release, manifest.schema_version, &minimum) {
+            newer_requires_app |= kind == FailureKind::AppRequired;
             continue;
         }
         return Ok(DataUpdate {

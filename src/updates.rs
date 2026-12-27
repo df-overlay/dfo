@@ -287,12 +287,49 @@ impl Compatibility {
         }
         Ok(())
     }
+
+    fn check(
+        &self,
+        release: DataVersion,
+        schema_version: u64,
+        minimum: &Version,
+    ) -> Result<(), FailureKind> {
+        if release < self.min_data_version {
+            return Err(FailureKind::Incompatible);
+        }
+        if self.max_data_version.is_some_and(|max| release > max)
+            || schema_version > store::SCHEMA_VERSION
+            || current_app_version().cmp_precedence(minimum).is_lt()
+        {
+            return Err(FailureKind::AppRequired);
+        }
+        if schema_version != store::SCHEMA_VERSION {
+            return Err(FailureKind::Incompatible);
+        }
+        Ok(())
+    }
 }
 
 fn compatibility() -> AppResult<Compatibility> {
     let range: Compatibility = serde_json::from_str(include_str!("../data-compatibility.json"))?;
     range.validate()?;
     Ok(range)
+}
+
+pub(crate) fn check_data_compatibility(
+    release: DataVersion,
+    schema_version: u64,
+    min_app_version: &str,
+) -> AppResult<()> {
+    let minimum =
+        FailureKind::InvalidFile.result(Version::parse(min_app_version).map_err(Into::into))?;
+    compatibility()?
+        .check(release, schema_version, &minimum)
+        .map_err(|kind| {
+            kind.wrap(
+                format!("Data {release}, schema {schema_version}, minimum app {minimum}").into(),
+            )
+        })
 }
 
 fn save_download(destination: &Path, bytes: &[u8], control: &Control) -> AppResult<()> {
@@ -322,14 +359,14 @@ pub fn verify_local_data(root: &Path, file: &Path) -> AppResult<()> {
         return Err("번역 파일 크기가 허용 범위를 벗어났습니다.".into());
     }
     let manifest: DataManifest = serde_json::from_slice(&std::fs::read(sidecar)?)?;
-    let range = compatibility()?;
+    check_data_compatibility(
+        manifest.release,
+        manifest.schema_version,
+        &manifest.min_app_version,
+    )?;
     let installed = local_build(root)?;
     if file.file_name().and_then(|f| f.to_str()) != Some(manifest.file.as_str())
         || !valid_filename(&manifest.file, "dfo")
-        || manifest.release < range.min_data_version
-        || range.max_data_version.is_some_and(|v| manifest.release > v)
-        || manifest.schema_version != store::SCHEMA_VERSION
-        || Version::parse(&manifest.min_app_version)? > current_app_version()
         || installed.game_version != manifest.game_version
         || installed.resource_version != manifest.resource_version
     {
