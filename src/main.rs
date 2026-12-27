@@ -107,7 +107,10 @@ fn run_overlay(dir: PathBuf, parent: u32) -> AppResult<()> {
     Ok(())
 }
 
-fn run(dir: PathBuf, args: Vec<OsString>) -> AppResult<()> {
+fn run(dir: PathBuf, mut args: Vec<OsString>) -> AppResult<()> {
+    if !windows::prepare_launch(&mut args)? {
+        return Ok(());
+    }
     if let [mode, parent, version, digest] = args.as_slice()
         && mode == "--apply-update"
     {
