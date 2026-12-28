@@ -1,6 +1,6 @@
 mod discovery;
 mod version;
-pub use discovery::{automatic_games, find_game, set_running_probe};
+pub use discovery::{Installation, detect_game, find_game, set_running_probe};
 pub use version::china_version;
 
 use crate::{AppResult, settings};
@@ -18,6 +18,8 @@ pub struct Config {
     extra: serde_json::Map<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub game_executable: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_detected_game_executable: Option<PathBuf>,
     pub remember_mission_screen: bool,
     pub show_map_operations: bool,
     pub map_mission_position: Option<PanelPosition>,
@@ -51,6 +53,7 @@ impl Default for Config {
         Self {
             extra: Default::default(),
             game_executable: None,
+            last_detected_game_executable: None,
             remember_mission_screen: true,
             show_map_operations: true,
             map_mission_position: None,

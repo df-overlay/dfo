@@ -57,11 +57,7 @@ fn run_overlay(dir: PathBuf, parent: u32) -> AppResult<()> {
     let Some(instance) = Instance::acquire()? else {
         return Err("DFO 오버레이가 이미 실행 중입니다.".into());
     };
-    let configured_exe = game::config(&dir)?
-        .game_executable
-        .as_deref()
-        .map(game::validate_game)
-        .transpose()?;
+    let configured_exe = game::config(&dir)?.manual_game();
     let (manifest, mut catalog) = translation::load(&dir)?;
     let progress = progress::Progress::load(&dir)?;
     let bindings = bindings::Bindings::load(&dir)?;
@@ -174,6 +170,7 @@ fn main() {
     let Ok(dir) = paths::local_directory() else {
         std::process::exit(1);
     };
+    game::set_running_probe(windows::running_china_game);
     if let [mode, file] = args.as_slice()
         && mode == "--verify-data"
     {

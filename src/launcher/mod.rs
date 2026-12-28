@@ -68,10 +68,6 @@ impl SettingsTab {
     }
 }
 
-struct DetectedInstallation {
-    directory: String,
-}
-
 pub struct Launcher {
     dir: PathBuf,
     window: LauncherWindow,
@@ -86,8 +82,6 @@ pub struct Launcher {
     game_path_input: String,
     saved_game_path: String,
     settings_state: user_settings::State,
-    discovery: Option<std::sync::mpsc::Receiver<Option<DetectedInstallation>>>,
-    automatic_game: Option<DetectedInstallation>,
     updates: updates::Updates,
     supervisor: u32,
     first_frame: bool,
@@ -132,8 +126,6 @@ impl Launcher {
             game_path_input: String::new(),
             saved_game_path: String::new(),
             settings_state: Default::default(),
-            discovery: None,
-            automatic_game: None,
             updates: updates::Updates::default(),
             first_frame: true,
             supervisor_handle: windows::watch_process(supervisor)?,
@@ -145,37 +137,8 @@ impl Launcher {
             show_map_operations,
             notice,
         };
-        game::set_running_probe(windows::running_china_game);
         app.updates.check(ctx, &app.dir);
         Ok(app)
-    }
-
-    fn detect_game(&mut self) {
-        let (send, receive) = std::sync::mpsc::channel();
-        self.automatic_game = None;
-        self.discovery = Some(receive);
-        std::thread::spawn(move || {
-            let detected = game::automatic_games()
-                .first()
-                .map(|exe| DetectedInstallation {
-                    directory: path_text(game::installation_directory(exe).unwrap_or(exe)),
-                });
-            let _ = send.send(detected);
-        });
-    }
-
-    fn poll_discovery(&mut self) {
-        let Some(worker) = &self.discovery else {
-            return;
-        };
-        match worker.try_recv() {
-            Ok(automatic) => {
-                self.automatic_game = automatic;
-                self.discovery = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.discovery = None,
-            Err(std::sync::mpsc::TryRecvError::Empty) => (),
-        }
     }
 
     fn message(&mut self, message: impl Into<String>, error: bool) {
@@ -217,11 +180,18 @@ impl Launcher {
     }
 
     fn home(&mut self, ui: &mut Ui) {
-        let extra_row = (self.notice.is_some() || self.updates.available())
-            && (self.updates.initial_progress().is_some()
-                || self.updates.initial_message().is_some());
+        let status_rows = if self.updates.game_missing() {
+            2
+        } else {
+            usize::from(
+                self.updates.initial_progress().is_some()
+                    || self.updates.initial_message().is_some(),
+            )
+        };
+        let rows = status_rows + usize::from(self.notice.is_some() || self.updates.available());
+        let trim = rows.saturating_sub(1) as f32 * 12.0;
         ui.vertical_centered(|ui| {
-            ui.add_space(if extra_row { 16.0 } else { 28.0 });
+            ui.add_space(28.0 - trim);
 
             ui.add(
                 egui::Image::new((self.logo.id(), vec2(216.0, 126.0)))
@@ -241,7 +211,7 @@ impl Launcher {
                 egui::Image::new((self.version.id(), self.version.size_vec2() * 2.0))
                     .alt_text(format!("v{}", df_overlay::updates::APP_VERSION)),
             );
-            ui.add_space(if extra_row { 14.0 } else { 26.0 });
+            ui.add_space(26.0 - trim);
             let width = ui.available_width().min(304.0);
             if self.overlay_running {
                 if primary(ui, "종료", true, width).clicked() {
@@ -327,7 +297,9 @@ impl eframe::App for Launcher {
             self.updates.cancel();
             return;
         }
-        self.poll_discovery();
+        if !self.updates.data_busy() && self.window.take_game_launch() {
+            self.updates.game_changed(ctx, &self.dir);
+        }
         self.updates
             .poll(ctx, &self.dir, self.supervisor, self.hwnd);
         self.read_binding_capture();

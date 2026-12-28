@@ -69,13 +69,14 @@ impl UpdateServer {
         &self,
         root: &Path,
         state: store::Installation,
+        executable: &Path,
         control: &Control,
     ) -> AppResult<DataUpdate> {
         releases::select(
             root,
             &self.repository,
             state,
-            || local_build(root),
+            || game_build(executable),
             |url, limit| {
                 FailureKind::Network.result(download::https_controlled(url, limit, control, false))
             },
@@ -262,7 +263,11 @@ pub(crate) struct GameTarget {
 }
 
 fn local_build(root: &Path) -> AppResult<GameTarget> {
-    let version = game::china_version(&game::find_game(root)?)?;
+    game_build(&game::find_game(root)?)
+}
+
+fn game_build(executable: &Path) -> AppResult<GameTarget> {
+    let version = game::china_version(executable)?;
     Ok(GameTarget {
         game_version: version.game_version.ok_or("Missing GameVersionStr")?,
         resource_version: version

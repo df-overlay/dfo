@@ -313,6 +313,9 @@ pub fn import_file(root: &Path, source: &Path, validate: Validator) -> AppResult
     data.config.game_executable = previous
         .as_ref()
         .and_then(|cfg| cfg.game_executable.clone());
+    data.config.last_detected_game_executable = previous
+        .as_ref()
+        .and_then(|cfg| cfg.last_detected_game_executable.clone());
     store::write_atomic(&file_path(root), &serde_json::to_vec_pretty(&data)?)?;
     logging::log(root, &format!("설정 가져오기 완료: {}", source.display()));
     if let Some(previous) = previous {

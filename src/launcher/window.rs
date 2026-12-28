@@ -24,14 +24,14 @@ use windows_sys::Win32::UI::Shell::{
 
 mod file_dialog;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, FindWindowW,
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HICON, IDI_APPLICATION, IsIconic,
-    IsWindowVisible, LoadIconW, MF_STRING, PostMessageW, RegisterWindowMessageW, SW_HIDE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_CONTEXTMENU, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONUP, WM_NCDESTROY,
-    WM_NULL, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DeregisterShellHookWindow, DestroyIcon,
+    DestroyMenu, FindWindowW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    HICON, HSHELL_WINDOWCREATED, IDI_APPLICATION, IsIconic, IsWindowVisible, LoadIconW, MF_STRING,
+    PostMessageW, RegisterShellHookWindow, RegisterWindowMessageW, SW_HIDE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_CONTEXTMENU, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+    WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 pub const TITLE: &str = "Delta Force Overlay";
@@ -121,8 +121,25 @@ struct State {
     recorded: Cell<Option<RecordedShortcut>>,
     destroyed: Cell<bool>,
     taskbar_created: u32,
+    shell_message: u32,
+    last_foreground: Cell<HWND>,
+    game_pid: Cell<u32>,
+    game_launched: Cell<bool>,
     icon: HICON,
     taskbar_style: isize,
+}
+
+impl State {
+    fn check_game_window(&self, hwnd: HWND) {
+        if !hwnd.is_null()
+            && let Some((pid, _)) =
+                crate::platform::windows::china_game_window(hwnd, self.game_pid.get())
+        {
+            self.game_pid.set(pid);
+            self.game_launched.set(true);
+            self.context.request_repaint();
+        }
+    }
 }
 
 impl Drop for State {
@@ -153,6 +170,10 @@ impl LauncherWindow {
             recorded: Cell::new(None),
             destroyed: Cell::new(false),
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+            shell_message: unsafe { RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()) },
+            last_foreground: Cell::new(unsafe { GetForegroundWindow() }),
+            game_pid: Cell::new(0),
+            game_launched: Cell::new(false),
             icon: tray_icon(),
             taskbar_style: unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & TASKBAR_FLAGS,
         });
@@ -170,6 +191,9 @@ impl LauncherWindow {
         }
         let dark = 1_i32;
         unsafe {
+            if state.shell_message != 0 {
+                RegisterShellHookWindow(hwnd);
+            }
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -182,6 +206,14 @@ impl LauncherWindow {
 
     pub fn can_paint(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+    }
+
+    pub fn take_game_launch(&self) -> bool {
+        let foreground = unsafe { GetForegroundWindow() };
+        if self.state.last_foreground.replace(foreground) != foreground {
+            self.state.check_game_window(foreground);
+        }
+        self.state.game_launched.replace(false)
     }
 
     pub fn exit(&self) {
@@ -282,6 +314,7 @@ impl Drop for LauncherWindow {
                 delete_icon(self.hwnd);
             }
             unsafe {
+                DeregisterShellHookWindow(self.hwnd);
                 RemoveWindowSubclass(self.hwnd, Some(window_proc), SUBCLASS_ID);
             }
         }
@@ -500,8 +533,15 @@ unsafe extern "system" fn window_proc(
             }
             state.destroyed.set(true);
             unsafe {
+                DeregisterShellHookWindow(hwnd);
                 RemoveWindowSubclass(hwnd, Some(window_proc), id);
             }
+        }
+        message if state.shell_message != 0 && message == state.shell_message => {
+            if wparam as u32 == HSHELL_WINDOWCREATED {
+                state.check_game_window(lparam as HWND);
+            }
+            return 0;
         }
         message if message == state.taskbar_created && state.overlay_active.get() => {
             state.tray.set(false);

@@ -6,8 +6,8 @@ mod surface;
 
 pub use df_overlay::logging::{install_panic_hook, log};
 pub(crate) use elevation::prepare_launch;
-pub(crate) use game_window::executable_of;
 use game_window::{GameWindow, is_cloaked};
+pub(crate) use game_window::{china_game_window, executable_of};
 pub use game_window::{focus_game, running_china_game};
 use settings::SettingsWatch;
 use surface::*;

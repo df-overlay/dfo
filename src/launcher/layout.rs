@@ -85,7 +85,11 @@ impl Launcher {
                 self.page = Page::Setting(SettingsTab::Updates);
             }
         }
-        if let Some(percent) = self.updates.initial_progress() {
+        if self.updates.game_missing() {
+            if game_path_notice(ui) {
+                self.open_setting(SettingsTab::Game, ui.ctx());
+            }
+        } else if let Some(percent) = self.updates.initial_progress() {
             download_notice(ui, "데이터", percent, true);
         } else if let Some((text, color)) = self.updates.initial_message() {
             centered_notice(ui, Some((text, color)));
@@ -156,6 +160,50 @@ impl Launcher {
                 }
             });
     }
+}
+
+fn game_path_notice(ui: &mut Ui) -> bool {
+    centered_notice(ui, Some((updates::GAME_MISSING, AMBER)));
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let font = FontId::proportional(SETTINGS_TEXT_SIZE);
+    let parts = ["게임을 실행하거나 ", "경로를 지정", "해 주세요."];
+    let widths = parts.map(|text| {
+        ui.painter()
+            .layout_no_wrap(text.into(), font.clone(), AMBER)
+            .size()
+            .x
+    });
+    let start = row.center().x - widths.iter().sum::<f32>() / 2.0;
+    let link_rect = egui::Rect::from_min_size(
+        egui::pos2(start + widths[0], row.top()),
+        vec2(widths[1], row.height()),
+    );
+    let link = ui
+        .interact(link_rect, ui.scope_id().with("game-path"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, parts[1]));
+    let color = if link.hovered() || link.has_focus() {
+        MINT
+    } else {
+        AMBER
+    };
+    let mut x = start;
+    for ((text, width), tint) in parts.into_iter().zip(widths).zip([AMBER, color, AMBER]) {
+        ui.painter().text(
+            egui::pos2(x, row.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            font.clone(),
+            tint,
+        );
+        x += width;
+    }
+    ui.painter().hline(
+        link_rect.x_range(),
+        row.bottom() - 2.0,
+        Stroke::new(1.0, color),
+    );
+    link.clicked()
 }
 
 pub(super) fn download_notice(ui: &mut Ui, name: &str, percent: Option<u8>, centered: bool) {

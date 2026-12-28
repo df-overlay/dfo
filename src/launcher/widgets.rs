@@ -201,28 +201,14 @@ pub(super) fn two_button_width(ui: &Ui) -> f32 {
     (ui.available_width() - ui.spacing().item_spacing.x) / 2.0
 }
 
-pub(super) fn path_field(
-    ui: &mut Ui,
-    window: &LauncherWindow,
-    value: &mut String,
-    fallback: &str,
-    dialog: &str,
-) -> bool {
+pub(super) fn path_field(ui: &mut Ui, window: &LauncherWindow, displayed: &str) -> Option<PathBuf> {
     ui.horizontal(|ui| {
         let field_width = ui.available_width() - ui.spacing().item_spacing.x - BROWSE_WIDTH;
-        let displayed = if value.is_empty() {
-            fallback
-        } else {
-            value.as_str()
-        };
         path_display(ui, displayed, field_width);
-        if settings_button(ui, "찾아보기", true, false, BROWSE_WIDTH).clicked()
-            && let Some(path) = window.pick_folder(dialog)
-        {
-            *value = path_text(&path);
-            return true;
+        if settings_button(ui, "찾아보기", true, false, BROWSE_WIDTH).clicked() {
+            return window.pick_folder("델타포스 설치 폴더 선택");
         }
-        false
+        None
     })
     .inner
 }

@@ -62,17 +62,27 @@ fn game_matches(path: &Path, configured_exe: Option<&Path>) -> bool {
             })
 }
 
+pub(crate) fn china_game_window(hwnd: HWND, previous_pid: u32) -> Option<(u32, PathBuf)> {
+    let pid = pid_of(hwnd);
+    if pid == 0 || pid == previous_pid {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe {
+        IsWindowVisible(hwnd) == 0
+            || !GetWindow(hwnd, GW_OWNER).is_null()
+            || GetClientRect(hwnd, &mut rect) == 0
+    } || rect.right - rect.left < 320
+        || rect.bottom - rect.top < 240
+    {
+        return None;
+    }
+    Some((pid, china_executable(&executable_of(pid)?)?))
+}
+
 pub fn running_china_game() -> Option<PathBuf> {
     unsafe extern "system" fn visit(hwnd: HWND, arg: LPARAM) -> i32 {
-        let mut rect = RECT::default();
-        if unsafe {
-            IsWindowVisible(hwnd) != 0
-                && GetWindow(hwnd, GW_OWNER).is_null()
-                && GetClientRect(hwnd, &mut rect) != 0
-        } && rect.right - rect.left >= 320
-            && rect.bottom - rect.top >= 240
-            && let Some(path) = executable_of(pid_of(hwnd)).and_then(|p| china_executable(&p))
-        {
+        if let Some((_, path)) = china_game_window(hwnd, 0) {
             unsafe { *(arg as *mut Option<PathBuf>) = Some(path) };
             return 0;
         }

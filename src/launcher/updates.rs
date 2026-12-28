@@ -6,7 +6,7 @@ use df_format::version::DataVersion;
 use df_overlay::{
     AppResult,
     download::Control,
-    store,
+    game, store,
     updates::{APP_VERSION, AppUpdate, DataUpdate, FailureKind, UpdateFailure, UpdateServer},
 };
 use eframe::egui::{
@@ -21,11 +21,19 @@ use std::{
 pub(super) struct Updates {
     app: Status<AppUpdate>,
     data: Status<DataUpdate>,
-    probe: Option<Receiver<AppResult<store::Installation>>>,
+    probe: Option<Receiver<AppResult<Probe>>>,
+    game: Option<game::Installation>,
     initial_data: bool,
     installed: Option<DataVersion>,
     log_dir: PathBuf,
 }
+
+struct Probe {
+    installed: store::Installation,
+    game: Option<game::Installation>,
+}
+
+pub(super) const GAME_MISSING: &str = "게임 설치 경로를 찾지 못했습니다.";
 
 #[derive(Clone, Copy)]
 enum Work {
@@ -39,6 +47,7 @@ enum Work {
 enum Status<T> {
     #[default]
     Unconfigured,
+    GameMissing,
     Silent,
     Working {
         work: Work,
@@ -75,8 +84,25 @@ impl Updates {
     pub fn needs_initial_data(&self) -> bool {
         self.probe.is_some() || self.initial_data
     }
+    pub fn game_missing(&self) -> bool {
+        matches!(self.data, Status::GameMissing)
+    }
+    pub fn automatic_directory(&self) -> Option<&Path> {
+        let game = self.game.as_ref().filter(|game| !game.manual)?;
+        game::installation_directory(&game.executable)
+    }
     pub fn is_working(&self) -> bool {
         self.probe.is_some() || self.app.working() || self.data.working()
+    }
+    pub fn data_busy(&self) -> bool {
+        self.probe.is_some()
+            || matches!(
+                self.data,
+                Status::Working {
+                    work: Work::Download(_) | Work::SyncData,
+                    ..
+                }
+            )
     }
     pub fn initial_progress(&self) -> Option<Option<u8>> {
         if let Status::Working {
@@ -134,19 +160,29 @@ impl Updates {
         if self.probe.is_some() || self.data.working() {
             return;
         }
+        self.probe_game(ctx, dir);
+    }
+
+    fn probe_game(&mut self, ctx: &Context, dir: &Path) {
         let root = dir.to_owned();
         let repaint = ctx.clone();
         let (send, receive) = std::sync::mpsc::channel();
         self.probe = Some(receive);
         std::thread::spawn(move || {
-            let _ = send.send(store::installation(&root));
+            let result = game::detect_game(&root).and_then(|game| {
+                Ok(Probe {
+                    installed: store::installation(&root)?,
+                    game,
+                })
+            });
+            let _ = send.send(result);
             repaint.request_repaint();
         });
     }
 
-    fn check_data(&mut self, ctx: &Context, dir: &Path, result: AppResult<store::Installation>) {
-        let installed = match result {
-            Ok(installed) => installed,
+    fn check_data(&mut self, ctx: &Context, dir: &Path, result: AppResult<Probe>) {
+        let Probe { installed, game } = match result {
+            Ok(probe) => probe,
             Err(error) => {
                 windows::log(dir, &format!("데이터 읽기 실패: {error}"));
                 self.initial_data = true;
@@ -156,16 +192,23 @@ impl Updates {
         };
         self.installed = installed.release;
         self.initial_data = !installed.usable;
+        self.game = game;
+        let Some(game) = &self.game else {
+            self.data = Status::GameMissing;
+            return;
+        };
         match UpdateServer::configured_data() {
             Ok(Some(server)) => {
                 let root = dir.to_owned();
+                let executable = game.executable.clone();
                 let work = if self.initial_data {
                     Work::SyncData
                 } else {
                     Work::Check
                 };
                 self.data.start(ctx, work, move |control| {
-                    let update = server.data_for_installation(&root, installed, control)?;
+                    let update =
+                        server.data_for_installation(&root, installed, &executable, control)?;
                     if matches!(work, Work::SyncData) && update.available() {
                         let (manifest, _) = update.install_controlled(&root, control)?;
                         Ok(data_finished(&update, manifest.release))
@@ -182,10 +225,13 @@ impl Updates {
         }
     }
     pub fn game_changed(&mut self, ctx: &Context, dir: &Path) {
-        self.probe = None;
+        if self.restarting() {
+            return;
+        }
         self.data.cancel();
         self.data = Status::Silent;
-        self.check(ctx, dir);
+        self.game = None;
+        self.probe_game(ctx, dir);
     }
     pub fn poll(&mut self, ctx: &Context, dir: &Path, supervisor: u32, hwnd: usize) {
         if let Some(probe) = &self.probe {
@@ -271,14 +317,7 @@ impl Updates {
                         }
                     }
                     Status::Prepared(update) => {
-                        let busy = self.probe.is_some()
-                            || matches!(
-                                self.data,
-                                Status::Working {
-                                    work: Work::Download(_) | Work::SyncData,
-                                    ..
-                                }
-                            );
+                        let busy = self.data_busy();
                         if overlay_running {
                             status(ui, "오버레이 종료 후 런처에서 재시작하세요.", AMBER);
                         } else if busy {
@@ -389,6 +428,7 @@ impl<T> Status<T> {
     fn message(&self) -> Option<(&str, Color32)> {
         Some(match self {
             Self::Unconfigured => ("서버에 연결할 수 없습니다.", AMBER),
+            Self::GameMissing => (GAME_MISSING, AMBER),
             Self::Working {
                 work: Work::Check, ..
             } => ("확인 중…", DIM),

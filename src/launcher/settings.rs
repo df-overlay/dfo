@@ -13,7 +13,6 @@ impl Launcher {
                     .map(|path| path_text(game::installation_directory(path).unwrap_or(path)))
                     .unwrap_or_default();
                 self.saved_game_path.clone_from(&self.game_path_input);
-                self.detect_game();
             }
             SettingsTab::Keys => self.binding_draft = self.bindings,
             SettingsTab::Management => {
@@ -40,20 +39,25 @@ impl Launcher {
     }
 
     pub(super) fn game_settings(&mut self, ui: &mut Ui) {
-        let automatic = self
-            .automatic_game
-            .as_ref()
-            .map_or("자동 탐색", |detected| detected.directory.as_str());
-        if path_field(
-            ui,
-            &self.window,
-            &mut self.game_path_input,
-            automatic,
-            "델타포스 설치 폴더 선택",
-        ) && let Some(saved) = optional_path(&self.saved_game_path)
-            && same_directory(&input_path(&self.game_path_input), &saved)
-        {
-            self.game_path_input.clone_from(&self.saved_game_path);
+        let automatic = self.updates.automatic_directory().map(path_text);
+        let displayed = match automatic.as_deref() {
+            Some(path)
+                if self.game_path_input.is_empty()
+                    || self.game_path_input == self.saved_game_path =>
+            {
+                path
+            }
+            _ if self.game_path_input.is_empty() => "자동 탐색",
+            _ => &self.game_path_input,
+        };
+        if let Some(path) = path_field(ui, &self.window, displayed) {
+            if optional_path(&self.saved_game_path)
+                .is_some_and(|saved| same_directory(&path, &saved))
+            {
+                self.game_path_input.clone_from(&self.saved_game_path);
+            } else {
+                self.game_path_input = path_text(&path);
+            }
         }
         ui.add_space(6.0);
         let version = df_overlay::updates::APP_VERSION;
@@ -233,7 +237,6 @@ impl Launcher {
         match tab {
             SettingsTab::Game => {
                 self.game_path_input.clear();
-                self.detect_game();
             }
             SettingsTab::Keys => {
                 self.cancel_binding_capture();
@@ -267,7 +270,6 @@ impl Launcher {
                 "게임 설치 경로를 저장하지 못했습니다."
             })?;
         }
-        self.detect_game();
         self.saved_game_path.clone_from(&self.game_path_input);
         self.updates.game_changed(ctx, &self.dir);
         Ok(())
@@ -467,6 +469,10 @@ mod tests {
         settings::prepare(root, validate_document)?;
         let path = settings::file_path(root);
         let mut doc: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let local = json!(r"C:\Games\CN\DeltaForce.exe");
+        doc["config"]["lastDetectedGameExecutable"] = local.clone();
+        fs::write(&path, serde_json::to_vec(&doc)?)?;
+        doc["config"]["lastDetectedGameExecutable"] = json!(r"D:\Elsewhere\CN.exe");
         doc["config"]["gameExecutable"] = json!(r"D:\Elsewhere\DF.exe");
         doc["bindings"]["map"]["keys"] = json!([75]);
         doc["missionProgress"]["department"] = json!([8]);
@@ -480,6 +486,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("gameExecutable");
+        doc["config"]["lastDetectedGameExecutable"] = local;
         assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, doc);
         Ok(())
     }
